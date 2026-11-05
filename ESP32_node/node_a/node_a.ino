@@ -11,7 +11,7 @@ const int led3 = 11;
 const int led4 = 3; 
 
 #define PIN_STATUS_LED        2
-const char* SECRET_KEY = "BUI_THE_VINH_IOT_2026_SECRET";
+const char* SECRET_KEY = "DOI_KHOA_BI_MAT_NAY";
 
 #define SERVICE_UUID_A        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_CONTROL_UUID_A   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -35,6 +35,9 @@ unsigned long lastAdvUpdateTime = 0;
 unsigned long lastKeepAliveTime = 0;
 bool isBroadcastingLog = false;
 
+
+
+// sử dụng thuật toán HMAC-SHA256 để tạo chữ ký số
 String computeShortHMAC(const String& message, const char* key) {
     byte hmacResult[32];
     mbedtls_md_context_t ctx;
@@ -49,6 +52,8 @@ String computeShortHMAC(const String& message, const char* key) {
     hexStr[8] = '\0';
     return String(hexStr);
 }
+
+
 
 void updateBLEAdvertising(const String& manufacturerPayload = "") {
     NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
@@ -135,7 +140,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         NimBLEDevice::startAdvertising();
     }
 };
-
+// tối ưu hàng đợi chống nghẽn / ngắt kết nối
 class ControlCharCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
         std::string val = pChar->getValue();
@@ -188,6 +193,7 @@ void setup() {
     digitalWrite(led4, LOW);
     digitalWrite(PIN_STATUS_LED, HIGH);
 
+    // Khởi tạo hàng đợi chứa các lệnh điều khiển led và chứa các log quảng bá 
     cmdQueue = xQueueCreate(20, sizeof(CommandItem));
     logQueue = xQueueCreate(20, sizeof(LogBroadcastItem));
 
