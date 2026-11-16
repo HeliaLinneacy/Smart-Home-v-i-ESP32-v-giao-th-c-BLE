@@ -1,10 +1,31 @@
-// 1. Khai báo thông tin cấu hình Blynk (Bắt buộc đặt ở đầu file)
-#define BLYNK_TEMPLATE_ID "TMPL6toRR1F0P"
+/*
+ * ============================================================================
+ *  NODE S - NÚT TRUNG TÂM (GATEWAY BLE <-> WI-FI)
+ *  Board : ESP32-S3-WROOM-1
+ *  Thư viện: NimBLE-Arduino 2.x, Blynk, ArduinoJson 7.x
+ * ----------------------------------------------------------------------------
+ *  Vai trò:
+ *   1. Quét BLE liên tục để bắt:
+ *        - Gói log của Node A     : "LOG:<id>:<lệnh>|<hmac>"
+ *        - Gói chuyển động Node B : "MOTION:<id>|<hmac>"
+ *   2. Làm BLE Server cho điện thoại: nhận lệnh (Write) và gửi cảnh báo
+ *      chuyển động "ALERT:MOTION:<id>" (Notify).
+ *   3. Làm BLE Client: kết nối Node A để gửi lệnh có chữ ký HMAC.
+ *   4. Kết nối Blynk Cloud: nhận lệnh từ V1..V4, đồng bộ trạng thái LED.
+ *   5. Ghi nhật ký hệ thống lên Supabase (bảng system_logs) bằng task nền.
+ *
+ *  Luồng xử lý: callback BLE chỉ phân tích + xác thực gói tin rồi đẩy vào
+ *  hàng đợi; loop() xử lý sự kiện, Blynk và gửi lệnh; task nền gửi HTTPS.
+ * ============================================================================
+ */
+
+// ---- Thông tin Blynk: bắt buộc khai báo trước khi include thư viện Blynk ----
+#define BLYNK_TEMPLATE_ID   "TMPL6toRR1F0P"
 #define BLYNK_TEMPLATE_NAME "dieu khien thiet bi"
-#define BLYNK_AUTH_TOKEN "TUYv1vd4YQ6fMwH8B6VQi4ZAMlVYca53"
+#define BLYNK_AUTH_TOKEN    "YOUR_BLYNK_AUTH_TOKEN"
 
 #include <Arduino.h>
-#include "wifiConfig.h"          // Đã bao gồm WiFi.h, WebServer.h, EEPROM.h, ArduinoJson.h, Ticker.h
+#include "wifiConfig.h"          // WiFi, WebServer, EEPROM, ArduinoJson, Ticker
 #include <BlynkSimpleEsp32.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -13,437 +34,493 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
-// Chân GPIO 2 đã được wifiConfig.h sử dụng làm ledPin báo trạng thái Wi-Fi
-// Chân GPIO 0 đã được wifiConfig.h sử dụng làm btnPin (Nhấn giữ 5s để xóa Wi-Fi cũ)
-#define PIN_SIGNAL_LED   3   // Đèn LED báo nhận tín hiệu BLE (GPIO 3)
+// ============================== CẤU HÌNH ===================================
+// GPIO2 (LED Wi-Fi) và GPIO0 (nút reset Wi-Fi) do wifiConfig.h quản lý
+static const uint8_t PIN_SIGNAL_LED = 3;   // Nháy 1 s mỗi khi nhận gói BLE hợp lệ
 
-const char* SUPABASE_URL  = "https://pktbrsuwkfjgmflrnajj.supabase.co";
-const char* SUPABASE_KEY  = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBrdGJyc3V3a2ZqZ21mbHJuYWpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI2NzQzMzksImV4cCI6MjEwODI1MDMzOX0.HqLZnS_eTnrRI6c1dsmNE2XZ_UyrepT4h_MbBQtbig8";
-const char* SECRET_KEY    = "BUI_THE_VINH_IOT_2026_SECRET";
+static const char* SUPABASE_URL = "https://your-project-ref.supabase.co";
+static const char* SUPABASE_KEY = "YOUR_SUPABASE_ANON_KEY";
+static const char* SECRET_KEY   = "DOI_KHOA_BI_MAT_NAY";   // Khóa HMAC dùng chung
+
+static const char* GATEWAY_NAME = "ESP32S3_NODE_S";
+static const char* NODE_A_NAME  = "NODE_A";
 
 #define SERVICE_UUID_A        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_CONTROL_UUID_A   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define SERVICE_UUID_S        "12345678-1234-5678-1234-56789abcdef0"
 #define CHAR_GATEWAY_UUID_S   "12345678-1234-5678-1234-56789abcdef1"
 
-NimBLECharacteristic* pGatewayNotifyChar = nullptr;
-NimBLEClient* pClientA = nullptr;
+// Lệnh tự động gửi Node A khi Node B báo có chuyển động (để "" nếu không dùng)
+static const char* MOTION_AUTO_COMMAND = "LED1_ON";
 
-NimBLEAddress nodeAAddress;
-volatile bool hasFoundNodeA = false;
-volatile bool motionEventDetected = false;
+// Bảng ánh xạ LED của Node A: chân GPIO (để ghi log) và chân ảo Blynk
+static const uint8_t NODE_A_LED_PINS[]  = {13, 12, 11, 3};
+static const uint8_t BLYNK_LED_VPINS[]  = {V1, V2, V3, V4};
+static const uint8_t NODE_A_LED_COUNT   = sizeof(NODE_A_LED_PINS) / sizeof(NODE_A_LED_PINS[0]);
 
-uint32_t lastHandledMotionId = 0;
-uint32_t lastHandledNodeALogId = 0;
+static const uint8_t  HMAC_HEX_LEN          = 8;
+static const uint32_t NODE_A_SCAN_MS        = 3000;
+static const uint32_t NODE_A_CONNECT_MS     = 5000;
+static const uint32_t BLYNK_RETRY_MS        = 10000;
+static const uint32_t BLYNK_CONNECT_MS      = 5000;
 
-// Biến quản lý kết nối Blynk
-bool blynkConnect = false;
-unsigned long lastBlynkRetry = 0;
-
-// Hàng đợi đẩy Log lên Supabase chạy ngầm (không làm gián đoạn BLE & Blynk)
+// ============================== KIỂU DỮ LIỆU ===============================
 struct SupabaseLogItem {
     char nodeName[16];
     char eventType[24];
-    char message[80];
+    char message[96];
 };
 
-// Hàng đợi lệnh BLE gửi sang Node A (hỗ trợ nhận nhiều lệnh liên tiếp từ Blynk và BLE)
-struct BLECmdItem {
+struct BleCommandItem {
     char cmd[24];
 };
 
-QueueHandle_t supabaseQueue;
-QueueHandle_t bleCmdQueue;
-Ticker ledTicker;
+enum GatewayEventType : uint8_t {
+    EVENT_NODE_A_LOG,   // Node A vừa thực thi một lệnh
+    EVENT_MOTION        // Node B phát hiện chuyển động
+};
 
-void turnOffSignalLED() {
-    digitalWrite(PIN_SIGNAL_LED, LOW);
-}
+struct GatewayEvent {
+    GatewayEventType type;
+    uint32_t         id;
+    char             cmd[24];
+};
 
-void triggerSignalLED() {
+// ============================== BIẾN TOÀN CỤC ==============================
+static NimBLECharacteristic* pGatewayChar = nullptr;   // Kênh BLE với điện thoại
+static NimBLEClient*         pClientA     = nullptr;   // Client kết nối Node A
+
+static NimBLEAddress  nodeAAddress;
+static volatile bool  hasFoundNodeA = false;
+
+static QueueHandle_t eventQueue    = nullptr;   // Callback quét BLE -> loop()
+static QueueHandle_t bleCmdQueue   = nullptr;   // Blynk / điện thoại -> Node A
+static QueueHandle_t supabaseQueue = nullptr;   // loop() -> task Supabase
+
+static Ticker   signalLedTicker;
+static bool     blynkWasConnected = false;
+static uint32_t lastBlynkRetryMs  = 0;
+
+// ============================== TIỆN ÍCH ===================================
+static void turnOffSignalLed() { digitalWrite(PIN_SIGNAL_LED, LOW); }
+
+static void flashSignalLed() {
     digitalWrite(PIN_SIGNAL_LED, HIGH);
-    ledTicker.once(1.0, turnOffSignalLED);
+    signalLedTicker.once(1.0, turnOffSignalLed);
 }
 
-// Đưa lệnh điều khiển vào hàng đợi để gửi sang Node A
-void enqueueBLECommand(const String& cmd) {
-    if (!bleCmdQueue) return;
-    BLECmdItem item;
-    strncpy(item.cmd, cmd.c_str(), sizeof(item.cmd) - 1);
-    item.cmd[sizeof(item.cmd) - 1] = '\0';
-    xQueueSend(bleCmdQueue, &item, 0);
+static void copyText(char* dst, size_t size, const char* src) {
+    strncpy(dst, src, size - 1);
+    dst[size - 1] = '\0';
 }
 
-// ================= CÁC HÀM XỬ LÝ SỰ KIỆN BLYNK =================
-BLYNK_CONNECTED() {
-    Serial.println("[BLYNK] Đã đồng bộ kết nối với Blynk Cloud!");
-    // Nếu muốn đồng bộ trạng thái nút nhấn khi vừa kết nối, bỏ comment dòng dưới:
-    // Blynk.syncVirtual(V1, V2, V3, V4);
+// Phân tích lệnh "LEDn_ON"/"LEDn_OFF" -> chỉ số LED (0..3) và trạng thái
+static bool parseLedCommand(const String& cmd, int& index, bool& isOn) {
+    if (!cmd.startsWith("LED") || cmd.length() < 7 || cmd.charAt(4) != '_') return false;
+    index = cmd.charAt(3) - '1';
+    String action = cmd.substring(5);
+    if (index < 0 || index >= NODE_A_LED_COUNT) return false;
+    if (action != "ON" && action != "OFF") return false;
+    isOn = (action == "ON");
+    return true;
 }
 
-BLYNK_WRITE(V1) {
-    int p = param.asInt();
-    String cmd = p ? "LED1_ON" : "LED1_OFF";
-    Serial.println("[BLYNK] Nhận lệnh V1 -> " + cmd);
-    enqueueBLECommand(cmd);
-}
-
-BLYNK_WRITE(V2) {
-    int p = param.asInt();
-    String cmd = p ? "LED2_ON" : "LED2_OFF";
-    Serial.println("[BLYNK] Nhận lệnh V2 -> " + cmd);
-    enqueueBLECommand(cmd);
-}
-
-BLYNK_WRITE(V3) {
-    int p = param.asInt();
-    String cmd = p ? "LED3_ON" : "LED3_OFF";
-    Serial.println("[BLYNK] Nhận lệnh V3 -> " + cmd);
-    enqueueBLECommand(cmd);
-}
-
-BLYNK_WRITE(V4) {
-    int p = param.asInt();
-    String cmd = p ? "LED4_ON" : "LED4_OFF";
-    Serial.println("[BLYNK] Nhận lệnh V4 -> " + cmd);
-    enqueueBLECommand(cmd);
-}
-
-// Đồng bộ ngược trạng thái thực tế từ Node A lên giao diện Blynk
-void syncStateToBlynk(const String& cmdName) {
-    if (!Blynk.connected()) return;
-    if (cmdName == "LED1_ON")       Blynk.virtualWrite(V1, 1);
-    else if (cmdName == "LED1_OFF") Blynk.virtualWrite(V1, 0);
-    else if (cmdName == "LED2_ON")  Blynk.virtualWrite(V2, 1);
-    else if (cmdName == "LED2_OFF") Blynk.virtualWrite(V2, 0);
-    else if (cmdName == "LED3_ON")  Blynk.virtualWrite(V3, 1);
-    else if (cmdName == "LED3_OFF") Blynk.virtualWrite(V3, 0);
-    else if (cmdName == "LED4_ON")  Blynk.virtualWrite(V4, 1);
-    else if (cmdName == "LED4_OFF") Blynk.virtualWrite(V4, 0);
-}
-// ===============================================================
-
-String computeShortHMAC(const String& message, const char* key) {
-    byte hmacResult[32];
+// ============================== BẢO MẬT (HMAC) =============================
+String computeShortHMAC(const String& message) {
+    uint8_t hmac[32];
     mbedtls_md_context_t ctx;
     mbedtls_md_init(&ctx);
     mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
-    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)key, strlen(key));
+    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)SECRET_KEY, strlen(SECRET_KEY));
     mbedtls_md_hmac_update(&ctx, (const unsigned char*)message.c_str(), message.length());
-    mbedtls_md_hmac_finish(&ctx, hmacResult);
+    mbedtls_md_hmac_finish(&ctx, hmac);
     mbedtls_md_free(&ctx);
-    char hexStr[9];
-    for (int i = 0; i < 4; i++) sprintf(hexStr + (i * 2), "%02x", hmacResult[i]);
-    hexStr[8] = '\0';
-    return String(hexStr);
+
+    char hex[9];
+    for (int i = 0; i < 4; i++) sprintf(hex + i * 2, "%02x", hmac[i]);
+    hex[8] = '\0';
+    return String(hex);
 }
 
-// Hàm tạo mô tả chi tiết cho từng lệnh bật/tắt LED từ Node A
-String formatLEDLogMessage(const String& cmd, uint32_t logId) {
-    if (cmd == "LED1_ON")  return "Điều khiển BẬT LED 1 (Chân 13) [#" + String(logId) + "]";
-    if (cmd == "LED1_OFF") return "Điều khiển TẮT LED 1 (Chân 13) [#" + String(logId) + "]";
-    if (cmd == "LED2_ON")  return "Điều khiển BẬT LED 2 (Chân 12) [#" + String(logId) + "]";
-    if (cmd == "LED2_OFF") return "Điều khiển TẮT LED 2 (Chân 12) [#" + String(logId) + "]";
-    if (cmd == "LED3_ON")  return "Điều khiển BẬT LED 3 (Chân 11) [#" + String(logId) + "]";
-    if (cmd == "LED3_OFF") return "Điều khiển TẮT LED 3 (Chân 11) [#" + String(logId) + "]";
-    if (cmd == "LED4_ON")  return "Điều khiển BẬT LED 4 (Chân 3) [#" + String(logId) + "]";
-    if (cmd == "LED4_OFF") return "Điều khiển TẮT LED 4 (Chân 3) [#" + String(logId) + "]";
-    return "Điều khiển Node A: " + cmd + " [#" + String(logId) + "]";
+// Tìm gói "<prefix>...|<hmac8>" trong dữ liệu quảng bá và kiểm tra chữ ký.
+// Thành công: trả về true và phần thông điệp (không gồm chữ ký) trong msgOut.
+static bool extractSignedMessage(const String& raw, const char* prefix, String& msgOut) {
+    int pos = raw.indexOf(prefix);
+    if (pos < 0) return false;
+
+    String packet = raw.substring(pos);
+    int sep = packet.indexOf('|');
+    if (sep < 0 || (int)packet.length() < sep + 1 + HMAC_HEX_LEN) return false;
+
+    String msg = packet.substring(0, sep);
+    String sig = packet.substring(sep + 1, sep + 1 + HMAC_HEX_LEN);
+    if (!sig.equalsIgnoreCase(computeShortHMAC(msg))) return false;
+
+    msgOut = msg;
+    return true;
 }
 
-// Đưa Log vào hàng đợi để Task chạy ngầm gửi lên Supabase
+// ============================== HÀNG ĐỢI ===================================
+void enqueueBleCommand(const String& cmd) {
+    if (!bleCmdQueue || cmd.length() == 0) return;
+    BleCommandItem item;
+    copyText(item.cmd, sizeof(item.cmd), cmd.c_str());
+    xQueueSend(bleCmdQueue, &item, 0);
+}
+
 void enqueueSupabaseLog(const char* nodeName, const String& eventType, const String& message) {
+    if (!supabaseQueue) return;
     SupabaseLogItem item;
-    strncpy(item.nodeName, nodeName, sizeof(item.nodeName) - 1);
-    item.nodeName[sizeof(item.nodeName) - 1] = '\0';
-
-    strncpy(item.eventType, eventType.c_str(), sizeof(item.eventType) - 1);
-    item.eventType[sizeof(item.eventType) - 1] = '\0';
-
-    strncpy(item.message, message.c_str(), sizeof(item.message) - 1);
-    item.message[sizeof(item.message) - 1] = '\0';
-
+    copyText(item.nodeName,  sizeof(item.nodeName),  nodeName);
+    copyText(item.eventType, sizeof(item.eventType), eventType.c_str());
+    copyText(item.message,   sizeof(item.message),   message.c_str());
     xQueueSend(supabaseQueue, &item, 0);
 }
 
-// Hàm gửi trực tiếp lên Supabase (được gọi bởi Task chạy ngầm)
-void pushLogToSupabase(const char* nodeName, const char* eventType, const char* message) {
+static void postGatewayEvent(GatewayEventType type, uint32_t id, const String& cmd = "") {
+    GatewayEvent ev;
+    ev.type = type;
+    ev.id   = id;
+    copyText(ev.cmd, sizeof(ev.cmd), cmd.c_str());
+    xQueueSend(eventQueue, &ev, 0);
+}
+
+// ============================== BLYNK ======================================
+static void onBlynkLedSwitch(uint8_t ledNumber, int value) {
+    String cmd = "LED" + String(ledNumber) + (value ? "_ON" : "_OFF");
+    Serial.println("[BLYNK] V" + String(ledNumber) + " -> " + cmd);
+    enqueueBleCommand(cmd);
+}
+
+BLYNK_CONNECTED() {
+    Serial.println("[BLYNK] Đã đồng bộ với Blynk Cloud.");
+}
+
+BLYNK_WRITE(V1) { onBlynkLedSwitch(1, param.asInt()); }
+BLYNK_WRITE(V2) { onBlynkLedSwitch(2, param.asInt()); }
+BLYNK_WRITE(V3) { onBlynkLedSwitch(3, param.asInt()); }
+BLYNK_WRITE(V4) { onBlynkLedSwitch(4, param.asInt()); }
+
+// Cập nhật trạng thái thật của Node A lên giao diện Blynk
+static void syncStateToBlynk(const String& cmd) {
+    if (!Blynk.connected()) return;
+
+    if (cmd == "ALL_ON" || cmd == "ALL_OFF") {
+        int value = (cmd == "ALL_ON") ? 1 : 0;
+        for (uint8_t i = 0; i < NODE_A_LED_COUNT; i++) Blynk.virtualWrite(BLYNK_LED_VPINS[i], value);
+        return;
+    }
+    int index;
+    bool isOn;
+    if (parseLedCommand(cmd, index, isOn)) {
+        Blynk.virtualWrite(BLYNK_LED_VPINS[index], isOn ? 1 : 0);
+    }
+}
+
+// Kết nối lại Blynk mỗi 10 s nếu bị mất (không chặn BLE)
+static void maintainBlynk() {
+    if (!wifiConfig.isConnected()) {
+        blynkWasConnected = false;
+        return;
+    }
+    if (Blynk.connected()) {
+        Blynk.run();
+        return;
+    }
+    if (blynkWasConnected) {
+        Serial.println("[BLYNK] Mất kết nối Blynk Cloud.");
+        blynkWasConnected = false;
+    }
+    if (lastBlynkRetryMs == 0 || millis() - lastBlynkRetryMs > BLYNK_RETRY_MS) {
+        lastBlynkRetryMs = millis();
+        Serial.println("[BLYNK] Đang kết nối Blynk Cloud...");
+        blynkWasConnected = Blynk.connect(BLYNK_CONNECT_MS);
+        Serial.println(blynkWasConnected ? "[BLYNK] Kết nối thành công!" : "[BLYNK] Kết nối thất bại, thử lại sau.");
+    }
+}
+
+// ============================== SUPABASE ===================================
+static String describeNodeACommand(const String& cmd, uint32_t logId) {
+    String suffix = " [#" + String(logId) + "]";
+    if (cmd == "ALL_ON")  return "Điều khiển BẬT tất cả LED" + suffix;
+    if (cmd == "ALL_OFF") return "Điều khiển TẮT tất cả LED" + suffix;
+
+    int index;
+    bool isOn;
+    if (parseLedCommand(cmd, index, isOn)) {
+        return String("Điều khiển ") + (isOn ? "BẬT" : "TẮT") + " LED " + String(index + 1) +
+               " (Chân " + String(NODE_A_LED_PINS[index]) + ")" + suffix;
+    }
+    return "Điều khiển Node A: " + cmd + suffix;
+}
+
+// Gửi một bản ghi lên bảng system_logs qua Supabase REST API
+static void pushLogToSupabase(const SupabaseLogItem& item) {
     if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("[SUPABASE] Lỗi: Wi-Fi chưa kết nối!");
+        Serial.println("[SUPABASE] Bỏ qua: Wi-Fi chưa kết nối.");
         return;
     }
 
     WiFiClientSecure client;
-    client.setInsecure();
+    client.setInsecure();   // Bỏ qua kiểm tra chứng chỉ (mô hình thử nghiệm)
     client.setTimeout(10);
 
     HTTPClient https;
     String endpoint = String(SUPABASE_URL) + "/rest/v1/system_logs";
-
-    if (https.begin(client, endpoint)) {
-        https.setTimeout(8000);
-        https.addHeader("Content-Type", "application/json");
-        https.addHeader("apikey", SUPABASE_KEY);
-        https.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
-        https.addHeader("Prefer", "return=minimal");
-
-        JsonDocument doc;
-        doc["node_name"]  = nodeName;
-        doc["event_type"] = eventType;
-        doc["message"]    = message;
-
-        String payload;
-        serializeJson(doc, payload);
-
-        int httpCode = https.POST(payload);
-        if (httpCode == 201 || httpCode == 200 || httpCode == 204) {
-            Serial.printf("[SUPABASE] ===> ĐÃ LƯU LOG (%s - %s) THÀNH CÔNG! <===\n", nodeName, eventType);
-        } else if (httpCode > 0) {
-            Serial.printf("[SUPABASE] Lỗi HTTP %d: %s\n", httpCode, https.getString().c_str());
-        } else {
-            Serial.printf("[SUPABASE] Lỗi kết nối HTTPS (%d): %s\n", httpCode, https.errorToString(httpCode).c_str());
-        }
-        https.end();
+    if (!https.begin(client, endpoint)) {
+        Serial.println("[SUPABASE] Không khởi tạo được kết nối HTTPS.");
+        return;
     }
+
+    https.setTimeout(8000);
+    https.addHeader("Content-Type", "application/json");
+    https.addHeader("apikey", SUPABASE_KEY);
+    https.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
+    https.addHeader("Prefer", "return=minimal");
+
+    JsonDocument doc;
+    doc["node_name"]  = item.nodeName;
+    doc["event_type"] = item.eventType;
+    doc["message"]    = item.message;
+    String payload;
+    serializeJson(doc, payload);
+
+    int code = https.POST(payload);
+    if (code == 200 || code == 201 || code == 204) {
+        Serial.printf("[SUPABASE] Đã lưu log (%s - %s)\n", item.nodeName, item.eventType);
+    } else if (code > 0) {
+        Serial.printf("[SUPABASE] Lỗi HTTP %d: %s\n", code, https.getString().c_str());
+    } else {
+        Serial.printf("[SUPABASE] Lỗi kết nối (%d): %s\n", code, https.errorToString(code).c_str());
+    }
+    https.end();
 }
 
-// Task chạy ngầm chuyên xử lý gửi dữ liệu lên Supabase để BLE luôn hoạt động 100% thời gian
-void supabaseWorkerTask(void* parameter) {
+// Task nền: gửi HTTPS mất vài trăm ms nên tách khỏi loop() để BLE/Blynk không bị chặn
+static void supabaseWorkerTask(void* parameter) {
     SupabaseLogItem item;
-    while (true) {
+    for (;;) {
         if (xQueueReceive(supabaseQueue, &item, portMAX_DELAY) == pdTRUE) {
-            pushLogToSupabase(item.nodeName, item.eventType, item.message);
+            pushLogToSupabase(item);
             vTaskDelay(pdMS_TO_TICKS(50));
         }
     }
 }
 
-bool sendBLECommandToNodeA(const String& command) {
-    NimBLEScan* pScan = NimBLEDevice::getScan();
-    pScan->stop();
+// ============================== BLE CLIENT -> NODE A =======================
+static bool isNodeA(const NimBLEAdvertisedDevice* dev) {
+    String name = String(dev->getName().c_str());
+    return name == NODE_A_NAME || name == "ESP32S3_NODE_A" ||
+           dev->isAdvertisingService(NimBLEUUID(SERVICE_UUID_A));
+}
 
-    if (!hasFoundNodeA) {
-        Serial.println("[NODE S] Đang quét tìm Node A (3 giây)...");
-        NimBLEScanResults results = pScan->getResults(3000, false);
-        for (int i = 0; i < results.getCount(); i++) {
-            const NimBLEAdvertisedDevice* dev = results.getDevice(i);
-            String devName = String(dev->getName().c_str());
-            if (devName == "NODE_A" || devName == "ESP32S3_NODE_A" || dev->isAdvertisingService(NimBLEUUID(SERVICE_UUID_A))) {
-                nodeAAddress = dev->getAddress();
-                hasFoundNodeA = true;
-                break;
-            }
+// Quét chủ động tối đa 3 s để tìm địa chỉ Node A (khi chưa biết)
+static bool locateNodeA(NimBLEScan* pScan) {
+    if (hasFoundNodeA) return true;
+
+    Serial.println("[NODE S] Đang quét tìm Node A...");
+    NimBLEScanResults results = pScan->getResults(NODE_A_SCAN_MS, false);
+    for (int i = 0; i < results.getCount(); i++) {
+        const NimBLEAdvertisedDevice* dev = results.getDevice(i);
+        if (isNodeA(dev)) {
+            nodeAAddress  = dev->getAddress();
+            hasFoundNodeA = true;
+            break;
         }
-        pScan->clearResults();
     }
+    pScan->clearResults();
+    return hasFoundNodeA;
+}
 
-    if (!hasFoundNodeA) {
-        Serial.println("[NODE S] Không tìm thấy Node A!");
-        pScan->start(0, false, false);
+// Kết nối Node A, ghi lệnh "<lệnh>|<hmac>" vào characteristic CONTROL rồi ngắt.
+static bool writeSignedCommand(const String& command) {
+    pClientA->setConnectTimeout(NODE_A_CONNECT_MS);
+    if (!pClientA->connect(nodeAAddress)) {
+        hasFoundNodeA = false;   // Địa chỉ có thể đã cũ -> lần sau quét lại
         return false;
     }
 
     bool success = false;
-    if (pClientA) {
-        pClientA->setConnectTimeout(5000);
-        if (pClientA->connect(nodeAAddress)) {
-            NimBLERemoteService* pSvc = pClientA->getService(SERVICE_UUID_A);
-            if (pSvc) {
-                NimBLERemoteCharacteristic* pChr = pSvc->getCharacteristic(CHAR_CONTROL_UUID_A);
-                if (pChr) {
-                    String signedPacket = command + "|" + computeShortHMAC(command, SECRET_KEY);
-                    if (pChr->writeValue(signedPacket.c_str(), signedPacket.length(), false)) {
-                        Serial.println("[NODE S -> NODE A] Đã gửi lệnh: " + command);
-                        success = true;
-                    }
-                }
-            }
-            pClientA->disconnect();
-        } else {
-            hasFoundNodeA = false;
-        }
+    NimBLERemoteService* pSvc = pClientA->getService(SERVICE_UUID_A);
+    NimBLERemoteCharacteristic* pChr = pSvc ? pSvc->getCharacteristic(CHAR_CONTROL_UUID_A) : nullptr;
+    if (pChr) {
+        String packet = command + "|" + computeShortHMAC(command);
+        success = pChr->writeValue(packet.c_str(), packet.length(), false);
     }
-
-    pScan->start(0, false, false);
+    pClientA->disconnect();
     return success;
 }
 
-class SystemScanCallbacks : public NimBLEScanCallbacks {
-    void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
-        String devName = String(advertisedDevice->getName().c_str());
+bool sendCommandToNodeA(const String& command) {
+    NimBLEScan* pScan = NimBLEDevice::getScan();
+    pScan->stop();   // Tạm dừng quét nền để dành sóng cho kết nối
 
-        if (devName == "NODE_A" || devName == "ESP32S3_NODE_A" || advertisedDevice->isAdvertisingService(NimBLEUUID(SERVICE_UUID_A))) {
-            nodeAAddress = advertisedDevice->getAddress();
+    bool success = false;
+    if (!locateNodeA(pScan)) {
+        Serial.println("[NODE S] Không tìm thấy Node A!");
+    } else if (pClientA) {
+        success = writeSignedCommand(command);
+        Serial.println(success ? "[NODE S -> NODE A] Đã gửi lệnh: " + command
+                               : "[NODE S -> NODE A] Gửi lệnh thất bại: " + command);
+    }
+
+    pScan->start(0, false, false);   // Quét nền trở lại
+    return success;
+}
+
+// ============================== CALLBACK BLE ===============================
+// Chạy trong task NimBLE: chỉ phân tích, xác thực, lọc trùng rồi đẩy sự kiện.
+class GatewayScanCallbacks : public NimBLEScanCallbacks {
+    uint32_t lastNodeALogId = 0;
+    uint32_t lastMotionId   = 0;
+
+    void onResult(const NimBLEAdvertisedDevice* dev) override {
+        if (isNodeA(dev)) {
+            nodeAAddress  = dev->getAddress();
             hasFoundNodeA = true;
         }
+        if (!dev->haveManufacturerData()) return;
 
-        if (advertisedDevice->haveManufacturerData()) {
-            std::string stdData = advertisedDevice->getManufacturerData();
-            String rawData = String(stdData.data(), stdData.length());
+        std::string data = dev->getManufacturerData();
+        String raw = String(data.data(), data.length());
+        String msg;
 
-            // 1. Bắt gói tin Log bật/tắt LED từ Node A (Định dạng: LOG:<id>:<cmd>|<hmac>)
-            int logPos = rawData.indexOf("LOG:");
-            if (logPos != -1) {
-                String validPacket = rawData.substring(logPos);
-                int sep = validPacket.indexOf('|');
-                if (sep != -1 && validPacket.length() >= sep + 9) {
-                    String msg = validPacket.substring(0, sep);
-                    String sig = validPacket.substring(sep + 1, sep + 9);
-
-                    if (sig.equalsIgnoreCase(computeShortHMAC(msg, SECRET_KEY))) {
-                        int firstColon = msg.indexOf(':');
-                        int secondColon = msg.indexOf(':', firstColon + 1);
-                        if (firstColon != -1 && secondColon != -1) {
-                            uint32_t logId = msg.substring(firstColon + 1, secondColon).toInt();
-                            String cmdName = msg.substring(secondColon + 1);
-
-                            if (logId != lastHandledNodeALogId) {
-                                lastHandledNodeALogId = logId;
-                                Serial.printf("\n[NODE S] ===> NHẬN LOG TỪ NODE A (#%u): %s <===\n", logId, cmdName.c_str());
-                                triggerSignalLED();
-
-                                // Đồng bộ trạng thái lên Blynk và đẩy log lên Supabase
-                                syncStateToBlynk(cmdName);
-                                String logDesc = formatLEDLogMessage(cmdName, logId);
-                                enqueueSupabaseLog("NODE_A", cmdName, logDesc);
-                            }
-                        }
-                    }
+        // Gói log Node A: "LOG:<id>:<lệnh>"
+        if (extractSignedMessage(raw, "LOG:", msg)) {
+            int colon1 = msg.indexOf(':');
+            int colon2 = msg.indexOf(':', colon1 + 1);
+            if (colon2 > colon1) {
+                uint32_t logId = msg.substring(colon1 + 1, colon2).toInt();
+                if (logId != lastNodeALogId) {
+                    lastNodeALogId = logId;
+                    postGatewayEvent(EVENT_NODE_A_LOG, logId, msg.substring(colon2 + 1));
                 }
             }
+        }
 
-            // 2. Bắt gói tin chuyển động từ Node B (Định dạng: MOTION:<id>|<hmac>)
-            int motionPos = rawData.indexOf("MOTION:");
-            if (motionPos != -1) {
-                String validPacket = rawData.substring(motionPos);
-                int sep = validPacket.indexOf('|');
-                if (sep != -1 && validPacket.length() >= sep + 9) {
-                    String msg = validPacket.substring(0, sep);
-                    String sig = validPacket.substring(sep + 1, sep + 9);
-
-                    if (sig.equalsIgnoreCase(computeShortHMAC(msg, SECRET_KEY))) {
-                        uint32_t currentMotionId = msg.substring(7).toInt();
-                        if (currentMotionId != lastHandledMotionId) {
-                            lastHandledMotionId = currentMotionId;
-                            motionEventDetected = true;
-                        }
-                    }
-                }
+        // Gói chuyển động Node B: "MOTION:<id>"
+        if (extractSignedMessage(raw, "MOTION:", msg)) {
+            uint32_t motionId = msg.substring(7).toInt();
+            if (motionId != lastMotionId) {
+                lastMotionId = motionId;
+                postGatewayEvent(EVENT_MOTION, motionId);
             }
         }
     }
 };
 
-static SystemScanCallbacks scanCallbacks;
-
-class PhoneCommandCallback : public NimBLECharacteristicCallbacks {
+// Điện thoại ghi lệnh vào characteristic của Node S -> chuyển tiếp sang Node A
+class PhoneCommandCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
         String cmd = String(pChar->getValue().c_str());
         cmd.trim();
         cmd.toUpperCase();
         if (cmd.length() > 0) {
-            enqueueBLECommand(cmd);
+            Serial.println("[PHONE -> NODE S] Nhận lệnh: " + cmd);
+            enqueueBleCommand(cmd);
         }
     }
 };
 
-void setup() {
-    Serial.begin(115200);
+static GatewayScanCallbacks  scanCallbacks;
+static PhoneCommandCallbacks phoneCallbacks;
 
-    pinMode(PIN_SIGNAL_LED, OUTPUT);
-    digitalWrite(PIN_SIGNAL_LED, LOW);
+// ============================== XỬ LÝ SỰ KIỆN ==============================
+static void handleNodeALog(uint32_t logId, const String& cmd) {
+    Serial.printf("\n[NODE S] ===> LOG TỪ NODE A (#%u): %s\n", logId, cmd.c_str());
+    flashSignalLed();
+    syncStateToBlynk(cmd);
+    enqueueSupabaseLog("NODE_A", cmd, describeNodeACommand(cmd, logId));
+}
 
-    // Khởi tạo hàng đợi Supabase và hàng đợi lệnh BLE
-    supabaseQueue = xQueueCreate(30, sizeof(SupabaseLogItem));
-    bleCmdQueue   = xQueueCreate(20, sizeof(BLECmdItem));
-    xTaskCreatePinnedToCore(supabaseWorkerTask, "SupabaseTask", 8192, NULL, 1, NULL, 0);
+static void handleMotion(uint32_t motionId) {
+    Serial.printf("\n[NODE S] ===> CHUYỂN ĐỘNG TỪ NODE B (#%u)\n", motionId);
+    flashSignalLed();
 
-    // Khởi tạo Wi-Fi qua wifiConfig (Đọc EEPROM hoặc phát Access Point cấu hình)
-    wifiConfig.begin();
-    if (wifiMode != 0) {
-        WiFi.setSleep(true);
+    // Cảnh báo tới điện thoại đang kết nối BLE với Node S
+    if (pGatewayChar) {
+        String alert = "ALERT:MOTION:" + String(motionId);
+        pGatewayChar->setValue(alert.c_str());
+        pGatewayChar->notify();
     }
 
-    // Cấu hình máy chủ Blynk
-    Blynk.config(BLYNK_AUTH_TOKEN, "blynk.cloud", 80);
+    enqueueSupabaseLog("NODE_S", "MOTION_DETECTED", "PIR phát hiện chuyển động #" + String(motionId));
+    enqueueBleCommand(MOTION_AUTO_COMMAND);
+}
 
-    // Khởi tạo BLE Gateway (Node S)
-    NimBLEDevice::init("ESP32S3_NODE_S");
+static void processGatewayEvents() {
+    GatewayEvent ev;
+    while (xQueueReceive(eventQueue, &ev, 0) == pdTRUE) {
+        if (ev.type == EVENT_NODE_A_LOG) handleNodeALog(ev.id, String(ev.cmd));
+        else                             handleMotion(ev.id);
+    }
+}
+
+// Mỗi vòng lặp gửi tối đa một lệnh để không chặn Blynk quá lâu
+static void processBleCommands() {
+    BleCommandItem item;
+    if (xQueueReceive(bleCmdQueue, &item, 0) == pdTRUE) {
+        sendCommandToNodeA(String(item.cmd));
+    }
+}
+
+// ============================== KHỞI TẠO ===================================
+static void setupBleGateway() {
+    NimBLEDevice::init(GATEWAY_NAME);
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
     pClientA = NimBLEDevice::createClient();
 
-    NimBLEServer* pServer = NimBLEDevice::createServer();
+    // Server cho điện thoại
+    NimBLEServer*  pServer  = NimBLEDevice::createServer();
     NimBLEService* pService = pServer->createService(SERVICE_UUID_S);
-
-    pGatewayNotifyChar = pService->createCharacteristic(
+    pGatewayChar = pService->createCharacteristic(
         CHAR_GATEWAY_UUID_S,
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY
     );
-    pGatewayNotifyChar->setCallbacks(new PhoneCommandCallback());
+    pGatewayChar->setCallbacks(&phoneCallbacks);
     pService->start();
 
     NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
     pAdvertising->addServiceUUID(SERVICE_UUID_S);
     pAdvertising->enableScanResponse(true);
-    pAdvertising->setName("ESP32S3_NODE_S");
+    pAdvertising->setName(GATEWAY_NAME);
     pAdvertising->start();
 
+    // Quét nền liên tục: interval 50 ms, window 31.25 ms, quét chủ động
     NimBLEScan* pScan = NimBLEDevice::getScan();
-    pScan->setScanCallbacks(&scanCallbacks, true);
+    pScan->setScanCallbacks(&scanCallbacks, true);   // true: nhận cả gói trùng
     pScan->setInterval(80);
     pScan->setWindow(50);
     pScan->setActiveScan(true);
     pScan->start(0, false, false);
-
-    Serial.println("[NODE S] Khởi tạo hoàn tất! Đang chạy Wi-Fi/Blynk và lắng nghe BLE...");
 }
 
+void setup() {
+    Serial.begin(115200);
+    pinMode(PIN_SIGNAL_LED, OUTPUT);
+    digitalWrite(PIN_SIGNAL_LED, LOW);
+
+    eventQueue    = xQueueCreate(20, sizeof(GatewayEvent));
+    bleCmdQueue   = xQueueCreate(20, sizeof(BleCommandItem));
+    supabaseQueue = xQueueCreate(30, sizeof(SupabaseLogItem));
+    xTaskCreatePinnedToCore(supabaseWorkerTask, "SupabaseTask", 8192, NULL, 1, NULL, 0);
+
+    // Wi-Fi: đọc EEPROM hoặc phát AP cấu hình
+    wifiConfig.begin();
+    if (!wifiConfig.isPortalMode()) {
+        WiFi.setSleep(true);   // Bắt buộc bật modem-sleep khi chạy song song Wi-Fi và BLE
+    }
+    Blynk.config(BLYNK_AUTH_TOKEN, "blynk.cloud", 80);
+
+    setupBleGateway();
+    Serial.println("[NODE S] Khởi tạo hoàn tất: Wi-Fi/Blynk + BLE gateway đang chạy.");
+}
+
+// ============================== VÒNG LẶP ===================================
 void loop() {
-    // 1. Duy trì kiểm tra nút nhấn Reset Wi-Fi (GPIO 0) và WebServer cấu hình Wi-Fi
-    wifiConfig.run();
-
-    // 2. Duy trì kết nối và xử lý sự kiện Blynk khi đã có Wi-Fi
-    if (WiFi.status() == WL_CONNECTED) {
-        if (!blynkConnect && (millis() - lastBlynkRetry > 10000 || lastBlynkRetry == 0)) {
-            lastBlynkRetry = millis();
-            Serial.println("[BLYNK] Connecting to blynk cloud...!");
-            if (Blynk.connect(5000)) {
-                Serial.println("[BLYNK] Connected to blynk cloud!");
-                blynkConnect = true;
-            } else {
-                Serial.println("[BLYNK] Connection failed. Try again later.");
-            }
-        }
-        if (!Blynk.connected()) {
-            blynkConnect = false;
-        } else {
-            Blynk.run();
-        }
-    } else {
-        blynkConnect = false;
-    }
-
-    // 3. Xử lý khi nhận tín hiệu chuyển động PIR từ Node B
-    if (motionEventDetected) {
-        motionEventDetected = false;
-        Serial.printf("\n[NODE S] ===> ĐÃ BẮT TÍN HIỆU NODE B (ID #%u) <===\n", lastHandledMotionId);
-        triggerSignalLED();
-
-        if (pGatewayNotifyChar) {
-            String alertMsg = "ALERT:MOTION:" + String(lastHandledMotionId);
-            pGatewayNotifyChar->setValue(alertMsg.c_str());
-            pGatewayNotifyChar->notify();
-        }
-
-        sendBLECommandToNodeA("LIGHT:1");
-        enqueueSupabaseLog("NODE_S", "MOTION_DETECTED", "PIR phát hiện chuyển động #" + String(lastHandledMotionId));
-    }
-
-    // 4. Xử lý hàng đợi lệnh điều khiển từ Blynk (V1-V4) hoặc từ BLE Điện thoại gửi sang Node A
-    BLECmdItem cmdItem;
-    if (xQueueReceive(bleCmdQueue, &cmdItem, 0) == pdTRUE) {
-        sendBLECommandToNodeA(String(cmdItem.cmd));
-    }
-
+    wifiConfig.run();        // Nút reset Wi-Fi + web cấu hình
+    maintainBlynk();         // Giữ kết nối Blynk Cloud
+    processGatewayEvents();  // Log Node A, chuyển động Node B
+    processBleCommands();    // Gửi lệnh sang Node A
     delay(20);
 }
