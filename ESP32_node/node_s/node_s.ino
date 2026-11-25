@@ -50,9 +50,6 @@ static const char* NODE_A_NAME  = "NODE_A";
 #define SERVICE_UUID_S        "12345678-1234-5678-1234-56789abcdef0"
 #define CHAR_GATEWAY_UUID_S   "12345678-1234-5678-1234-56789abcdef1"
 
-// Lệnh tự động gửi Node A khi Node B báo có chuyển động (để "" nếu không dùng)
-static const char* MOTION_AUTO_COMMAND = "LED1_ON";
-
 // Bảng ánh xạ LED của Node A: chân GPIO (để ghi log) và chân ảo Blynk
 static const uint8_t NODE_A_LED_PINS[]  = {13, 12, 11, 3};
 static const uint8_t BLYNK_LED_VPINS[]  = {V1, V2, V3, V4};
@@ -192,10 +189,6 @@ static void onBlynkLedSwitch(uint8_t ledNumber, int value) {
     enqueueBleCommand(cmd);
 }
 
-BLYNK_CONNECTED() {
-    Serial.println("[BLYNK] Đã đồng bộ với Blynk Cloud.");
-}
-
 BLYNK_WRITE(V1) { onBlynkLedSwitch(1, param.asInt()); }
 BLYNK_WRITE(V2) { onBlynkLedSwitch(2, param.asInt()); }
 BLYNK_WRITE(V3) { onBlynkLedSwitch(3, param.asInt()); }
@@ -310,8 +303,7 @@ static void supabaseWorkerTask(void* parameter) {
 // ============================== BLE CLIENT -> NODE A =======================
 static bool isNodeA(const NimBLEAdvertisedDevice* dev) {
     String name = String(dev->getName().c_str());
-    return name == NODE_A_NAME || name == "ESP32S3_NODE_A" ||
-           dev->isAdvertisingService(NimBLEUUID(SERVICE_UUID_A));
+    return name == NODE_A_NAME || dev->isAdvertisingService(NimBLEUUID(SERVICE_UUID_A));
 }
 
 // Quét chủ động tối đa 3 s để tìm địa chỉ Node A (khi chưa biết)
@@ -444,8 +436,7 @@ static void handleMotion(uint32_t motionId) {
         pGatewayChar->notify();
     }
 
-    enqueueSupabaseLog("NODE_S", "MOTION_DETECTED", "PIR phát hiện chuyển động #" + String(motionId));
-    enqueueBleCommand(MOTION_AUTO_COMMAND);
+    enqueueSupabaseLog("NODE_B", "MOTION_DETECTED", "PIR phát hiện chuyển động #" + String(motionId));
 }
 
 static void processGatewayEvents() {
