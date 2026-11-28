@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lightbulb
@@ -43,6 +44,8 @@ import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ToggleOn
 import androidx.compose.material.icons.filled.WaterDrop
+import androidx.compose.material.icons.filled.Wifi
+import com.example.wifi.ConnectionMode
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -99,6 +102,9 @@ fun ControlScreen(
   val isRepeating by viewModel.isRepeating.collectAsStateWithLifecycle()
   val repeatCommand by viewModel.repeatCommand.collectAsStateWithLifecycle()
   val repeatInterval by viewModel.repeatIntervalMs.collectAsStateWithLifecycle()
+  val connectionMode by viewModel.connectionMode.collectAsStateWithLifecycle()
+  val blynkStatus by viewModel.blynkDeviceStatus.collectAsStateWithLifecycle()
+  val blynkConfig by viewModel.blynkConfig.collectAsStateWithLifecycle()
 
   var showAddMacroDialog by remember { mutableStateOf(false) }
   var showAddSwitchDialog by remember { mutableStateOf(false) }
@@ -148,10 +154,82 @@ fun ControlScreen(
           color = MaterialTheme.colorScheme.onBackground
         )
         Text(
-          text = "Điều khiển Relay, công tắc thiết bị số, PWM và Robot",
+          text = when (connectionMode) {
+            ConnectionMode.BLYNK_CLOUD -> "Điều khiển ESP32 qua WiFi Blynk Cloud IoT"
+            ConnectionMode.LOCAL_WIFI -> "Điều khiển ESP32 qua mạng WiFi LAN cục bộ"
+            ConnectionMode.BLUETOOTH -> "Điều khiển Relay, công tắc thiết bị số, PWM và Robot qua Bluetooth"
+          },
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+      }
+    }
+
+    // Active WiFi / Blynk Cloud Mode Indicator Card
+    if (connectionMode == ConnectionMode.BLYNK_CLOUD) {
+      Card(
+        colors = CardDefaults.cardColors(
+          containerColor = if (blynkStatus.isConnected) TerminalMint.copy(alpha = 0.12f) else TerminalAmber.copy(alpha = 0.12f)
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Icon(
+            imageVector = Icons.Default.Cloud,
+            contentDescription = null,
+            tint = if (blynkStatus.isConnected) TerminalMint else TerminalAmber,
+            modifier = Modifier.size(24.dp)
+          )
+          Spacer(modifier = Modifier.width(10.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = if (blynkStatus.isConnected) "WiFi Blynk Cloud: ESP32 Online (Ping: ${blynkStatus.pingMs}ms)" else "WiFi Blynk Cloud: Đang kết nối hoặc ESP32 Offline",
+              fontWeight = FontWeight.Bold,
+              fontSize = 12.sp,
+              color = if (blynkStatus.isConnected) TerminalMint else TerminalAmber
+            )
+            Text(
+              text = "Chân ảo: Relay 1=${blynkConfig.relay1Pin} • Relay 2=${blynkConfig.relay2Pin} • LED=${blynkConfig.ledPin} • PWM=${blynkConfig.pwmPin}",
+              fontSize = 10.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+        }
+      }
+    } else if (connectionMode == ConnectionMode.LOCAL_WIFI) {
+      Card(
+        colors = CardDefaults.cardColors(containerColor = TerminalCyan.copy(alpha = 0.12f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Icon(Icons.Default.Wifi, contentDescription = null, tint = TerminalCyan, modifier = Modifier.size(22.dp))
+          Spacer(modifier = Modifier.width(10.dp))
+          Column {
+            Text(
+              text = "WiFi LAN Cục bộ (Trực tiếp)",
+              fontWeight = FontWeight.Bold,
+              fontSize = 12.sp,
+              color = TerminalCyan
+            )
+            Text(
+              text = "Địa chỉ: ${viewModel.localWifiConfig.value.baseUrl}",
+              fontSize = 10.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+          }
+        }
       }
     }
 

@@ -16,6 +16,11 @@ import com.example.data.model.MetricPoint
 import com.example.data.model.ParsedTelemetry
 import com.example.data.model.TelemetryParser
 import com.example.data.repository.BleRepository
+import com.example.wifi.BlynkConfig
+import com.example.wifi.BlynkDeviceStatus
+import com.example.wifi.BlynkManager
+import com.example.wifi.ConnectionMode
+import com.example.wifi.LocalWifiConfig
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +48,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   val database = AppDatabase.getDatabase(application)
   val repository = BleRepository(database)
   val bleManager = BleManager(application)
+  val blynkManager = BlynkManager(application)
+
+  // Active Connection Mode (BLE, Blynk Cloud WiFi, Local WiFi)
+  val connectionMode = MutableStateFlow(ConnectionMode.BLUETOOTH)
+
+  // Blynk Cloud & WiFi States
+  val blynkConfig: StateFlow<BlynkConfig> = blynkManager.blynkConfig
+  val localWifiConfig: StateFlow<LocalWifiConfig> = blynkManager.localWifiConfig
+  val blynkDeviceStatus: StateFlow<BlynkDeviceStatus> = blynkManager.deviceStatus
+  val blynkCachedPins: StateFlow<Map<String, String>> = blynkManager.cachedPinValues
+  val isBlynkPolling: StateFlow<Boolean> = blynkManager.isPolling
 
   val connectionStatus: StateFlow<ConnectionStatus> = bleManager.connectionStatus
   val connectedDeviceName: StateFlow<String?> = bleManager.connectedDeviceName
@@ -155,6 +171,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       bleManager.incomingPackets.collect { packet ->
         handleBlePacket(packet)
       }
+    }
+
+    // Network & Blynk packet handler
+    blynkManager.onPacketReceived = { direction, text, isError ->
+      handleNetworkPacket(direction, text, isError)
+    }
+
+    // Observe Blynk cached pin changes to update Telemetry & Relay states
+    viewModelScope.launch {
+      blynkManager.cachedPinValues.collect { pins ->
+        handleBlynkPinUpdates(pins)
+      }
+    }
+  }
+
+  private fun handleNetworkPacket(direction: String, text: String, isError: Boolean = false) {
+    itemCounter++
+    val now = System.currentTimeMillis()
+    val timeStr = timeFormatter.format(Date(now))
+    val item = TerminalDisplayItem(
+      id = itemCounter,
+      timestamp = now,
+      formattedTime = timeStr,
+      direction = direction,
+      text = text,
+      hex = ""
+    )
+
+    val current = _terminalItems.value.toMutableList()
+    if (current.size >= 1000) {
+      current.removeAt(0)
+    }
+    current.add(item)
+    _terminalItems.value = current
+
+    if (autoSaveToDb.value && direction != "SYS") {
+      viewModelScope.launch {
+        val devName = when (connectionMode.value) {
+          ConnectionMode.BLYNK_CLOUD -> "ESP32 (Blynk Cloud)"
+          ConnectionMode.LOCAL_WIFI -> "ESP32 (${localWifiConfig.value.ipAddress})"
+          ConnectionMode.BLUETOOTH -> connectedDeviceName.value ?: "ESP32"
+        }
+        val devAddr = when (connectionMode.value) {
+          ConnectionMode.BLYNK_CLOUD -> blynkConfig.value.serverHost
+          ConnectionMode.LOCAL_WIFI -> localWifiConfig.value.baseUrl
+          ConnectionMode.BLUETOOTH -> connectedDeviceAddress.value ?: ""
+        }
+        repository.insertLog(
+          direction = direction,
+          message = text,
+          hexData = "",
+          deviceName = devName,
+          deviceAddress = devAddr,
+          tag = if (direction == "RX") "WIFI_DATA" else "WIFI_CMD"
+        )
+      }
+    }
+  }
+
+  private fun handleBlynkPinUpdates(pins: Map<String, String>) {
+    if (pins.isEmpty()) return
+    val config = blynkConfig.value
+    val now = System.currentTimeMillis()
+
+    val tempStr = pins[config.tempPin.uppercase()] ?: pins[config.tempPin.lowercase()]
+    val humStr = pins[config.humidityPin.uppercase()] ?: pins[config.humidityPin.lowercase()]
+    val voltStr = pins[config.voltagePin.uppercase()] ?: pins[config.voltagePin.lowercase()]
+
+    val temp = tempStr?.toFloatOrNull()
+    val hum = humStr?.toFloatOrNull()
+    val volt = voltStr?.toFloatOrNull()
+
+    val r1Str = pins[config.relay1Pin.uppercase()] ?: pins[config.relay1Pin.lowercase()]
+    val r2Str = pins[config.relay2Pin.uppercase()] ?: pins[config.relay2Pin.lowercase()]
+    val ledStr = pins[config.ledPin.uppercase()] ?: pins[config.ledPin.lowercase()]
+
+    r1Str?.let { relay1State.value = (it == "1" || it.equals("true", true)) }
+    r2Str?.let { relay2State.value = (it == "1" || it.equals("true", true)) }
+    ledStr?.let { ledState.value = (it == "1" || it.equals("true", true)) }
+
+    if (temp != null || hum != null || volt != null) {
+      val telemetry = ParsedTelemetry(
+        temperature = temp,
+        humidity = hum,
+        voltage = volt,
+        relay1State = relay1State.value,
+        relay2State = relay2State.value,
+        ledState = ledState.value,
+        rawText = "Blynk: T=$temp°C, H=$hum%, V=${volt}V"
+      )
+      _latestTelemetry.value = telemetry
+
+      temp?.let { t ->
+        val list = _temperatureHistory.value.toMutableList()
+        list.add(MetricPoint(now, t))
+        if (list.size > 50) list.removeAt(0)
+        _temperatureHistory.value = list
+      }
+
+      hum?.let { h ->
+        val list = _humidityHistory.value.toMutableList()
+        list.add(MetricPoint(now, h))
+        if (list.size > 50) list.removeAt(0)
+        _humidityHistory.value = list
+      }
+
+      volt?.let { v ->
+        val list = _voltageHistory.value.toMutableList()
+        list.add(MetricPoint(now, v))
+        if (list.size > 50) list.removeAt(0)
+        _voltageHistory.value = list
+      }
+
+      val tList = _telemetryList.value.toMutableList()
+      tList.add(0, telemetry)
+      if (tList.size > 100) tList.removeLast()
+      _telemetryList.value = tList
     }
   }
 
@@ -277,7 +410,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun sendCommand(command: String, isHex: Boolean = false) {
     lastUserCommandTimestamp = System.currentTimeMillis()
-    bleManager.send(command, isHex)
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> {
+        bleManager.send(command, isHex)
+      }
+      ConnectionMode.BLYNK_CLOUD -> {
+        executeBlynkCommand(command)
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand(command.trim())
+        }
+      }
+    }
+  }
+
+  private fun executeBlynkCommand(command: String) {
+    val trimmed = command.trim()
+    val cfg = blynkConfig.value
+    viewModelScope.launch {
+      val writeRegex = Regex("""^([vV]\d+)\s*[:=]\s*([^\r\n]+)$""")
+      val readRegex = Regex("""^(?:get|read)\s+([vV]\d+)|([vV]\d+)\?$""", RegexOption.IGNORE_CASE)
+      val matchWrite = writeRegex.find(trimmed)
+      val matchRead = readRegex.find(trimmed)
+
+      when {
+        matchWrite != null -> {
+          val pin = matchWrite.groupValues[1].uppercase()
+          val value = matchWrite.groupValues[2].trim()
+          blynkManager.updatePin(pin, value)
+        }
+        matchRead != null -> {
+          val pin = (matchRead.groupValues[1].ifEmpty { matchRead.groupValues[2] }).uppercase()
+          blynkManager.getPin(pin)
+        }
+        trimmed.startsWith("RELAY:1:", ignoreCase = true) -> {
+          val isOn = trimmed.endsWith("ON", ignoreCase = true)
+          blynkManager.updatePin(cfg.relay1Pin, if (isOn) 1 else 0)
+        }
+        trimmed.startsWith("RELAY:2:", ignoreCase = true) -> {
+          val isOn = trimmed.endsWith("ON", ignoreCase = true)
+          blynkManager.updatePin(cfg.relay2Pin, if (isOn) 1 else 0)
+        }
+        trimmed.startsWith("LED:", ignoreCase = true) -> {
+          val isOn = trimmed.endsWith("ON", ignoreCase = true)
+          blynkManager.updatePin(cfg.ledPin, if (isOn) 1 else 0)
+        }
+        trimmed.startsWith("BUZZER:", ignoreCase = true) -> {
+          blynkManager.updatePin(cfg.buzzerPin, 1)
+          delay(300)
+          blynkManager.updatePin(cfg.buzzerPin, 0)
+        }
+        trimmed.startsWith("PWM:", ignoreCase = true) -> {
+          val pwmVal = trimmed.substringAfter("PWM:").trim().toIntOrNull() ?: 128
+          blynkManager.updatePin(cfg.pwmPin, pwmVal)
+        }
+        trimmed.startsWith("SERVO:", ignoreCase = true) -> {
+          val sVal = trimmed.substringAfter("SERVO:").trim().toIntOrNull() ?: 90
+          blynkManager.updatePin(cfg.servoPin, sVal)
+        }
+        trimmed.equals("STATUS", ignoreCase = true) || trimmed.equals("PING", ignoreCase = true) -> {
+          blynkManager.checkHardwareConnected()
+          blynkManager.syncTelemetryPins()
+        }
+        else -> {
+          blynkManager.onPacketReceived?.invoke("TX", "Blynk: $trimmed", false)
+          blynkManager.updatePin("V0", trimmed)
+        }
+      }
+    }
   }
 
   fun sendMacro(button: CustomButton) {
@@ -331,24 +532,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun toggleRelay1() {
     val next = !relay1State.value
     relay1State.value = next
-    sendCommand("RELAY:1:${if (next) "ON" else "OFF"}\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("RELAY:1:${if (next) "ON" else "OFF"}\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.relay1Pin, if (next) 1 else 0)
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("RELAY:1:${if (next) "ON" else "OFF"}")
+        }
+      }
+    }
   }
 
   fun toggleRelay2() {
     val next = !relay2State.value
     relay2State.value = next
-    sendCommand("RELAY:2:${if (next) "ON" else "OFF"}\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("RELAY:2:${if (next) "ON" else "OFF"}\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.relay2Pin, if (next) 1 else 0)
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("RELAY:2:${if (next) "ON" else "OFF"}")
+        }
+      }
+    }
   }
 
   fun toggleLed() {
     val next = !ledState.value
     ledState.value = next
-    sendCommand("LED:${if (next) "ON" else "OFF"}\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("LED:${if (next) "ON" else "OFF"}\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.ledPin, if (next) 1 else 0)
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("LED:${if (next) "ON" else "OFF"}")
+        }
+      }
+    }
   }
 
   fun triggerBuzzer() {
     buzzerState.value = true
-    sendCommand("BUZZER:BEEP\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("BUZZER:BEEP\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.buzzerPin, 1)
+          delay(300)
+          blynkManager.updatePin(blynkConfig.value.buzzerPin, 0)
+          buzzerState.value = false
+        }
+        return
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("BUZZER:BEEP")
+        }
+      }
+    }
     viewModelScope.launch {
       delay(300)
       buzzerState.value = false
@@ -361,7 +614,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun commitPwm() {
     val intVal = pwmValue.value.toInt().coerceIn(0, 255)
-    sendCommand("PWM:$intVal\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("PWM:$intVal\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.pwmPin, intVal)
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("PWM:$intVal")
+        }
+      }
+    }
   }
 
   fun updateServo(value: Float) {
@@ -370,7 +635,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun commitServo() {
     val intVal = servoValue.value.toInt().coerceIn(0, 180)
-    sendCommand("SERVO:$intVal\n")
+    when (connectionMode.value) {
+      ConnectionMode.BLUETOOTH -> sendCommand("SERVO:$intVal\n")
+      ConnectionMode.BLYNK_CLOUD -> {
+        viewModelScope.launch {
+          blynkManager.updatePin(blynkConfig.value.servoPin, intVal)
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        viewModelScope.launch {
+          blynkManager.sendLocalHttpCommand("SERVO:$intVal")
+        }
+      }
+    }
+  }
+
+  fun setConnectionMode(mode: ConnectionMode) {
+    connectionMode.value = mode
+    when (mode) {
+      ConnectionMode.BLYNK_CLOUD -> {
+        checkBlynkConnection()
+        if (blynkConfig.value.autoSyncIntervalSeconds > 0) {
+          blynkManager.startAutoPolling()
+        }
+      }
+      ConnectionMode.LOCAL_WIFI -> {
+        blynkManager.stopAutoPolling()
+      }
+      ConnectionMode.BLUETOOTH -> {
+        // BLE mode
+      }
+    }
+  }
+
+  fun updateBlynkConfig(config: BlynkConfig) {
+    blynkManager.updateBlynkConfig(config)
+  }
+
+  fun updateLocalWifiConfig(config: LocalWifiConfig) {
+    blynkManager.updateLocalWifiConfig(config)
+  }
+
+  fun checkBlynkConnection() {
+    viewModelScope.launch {
+      blynkManager.checkHardwareConnected()
+    }
+  }
+
+  fun syncBlynkTelemetry() {
+    viewModelScope.launch {
+      blynkManager.syncTelemetryPins()
+    }
+  }
+
+  fun toggleBlynkPolling() {
+    if (isBlynkPolling.value) {
+      blynkManager.stopAutoPolling()
+    } else {
+      blynkManager.startAutoPolling()
+    }
+  }
+
+  fun writeBlynkPin(pin: String, value: Any) {
+    viewModelScope.launch {
+      blynkManager.updatePin(pin, value)
+    }
+  }
+
+  fun readBlynkPin(pin: String) {
+    viewModelScope.launch {
+      blynkManager.getPin(pin)
+    }
+  }
+
+  fun testLocalPing() {
+    viewModelScope.launch {
+      blynkManager.checkLocalPing()
+    }
   }
 
   fun sendRobotCommand(action: String) {

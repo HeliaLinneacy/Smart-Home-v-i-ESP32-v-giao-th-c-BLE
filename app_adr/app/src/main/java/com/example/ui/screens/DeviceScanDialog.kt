@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Devices
@@ -230,14 +231,25 @@ fun DeviceScanDialog(
           Tab(
             selected = selectedTab == 0,
             onClick = { selectedTab = 0 },
-            text = { Text("Quét thiết bị (${devices.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+            text = { Text("Bluetooth (${devices.size})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
           )
           Tab(
             selected = selectedTab == 1,
             onClick = { selectedTab = 1 },
             text = {
               Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Cấu hình UUID", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(14.dp), tint = TerminalMint)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("WiFi & Blynk", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TerminalMint)
+              }
+            }
+          )
+          Tab(
+            selected = selectedTab == 2,
+            onClick = { selectedTab = 2 },
+            text = {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Cấu hình UUID", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 if (discoveredGattServices.isNotEmpty()) {
                   Spacer(modifier = Modifier.width(4.dp))
                   Box(
@@ -533,7 +545,7 @@ fun DeviceScanDialog(
                     onConnect = {
                       viewModel.connect(dev)
                       // If user connects, switch to UUID tab to view discovered services
-                      selectedTab = 1
+                      selectedTab = 2
                     }
                   )
                 }
@@ -542,8 +554,13 @@ fun DeviceScanDialog(
           }
         }
 
-        // TAB 1: Cấu hình UUID BLE & GATT Explorer
+        // TAB 1: WiFi & Blynk Cloud IoT
         if (selectedTab == 1) {
+          BlynkWifiTab(viewModel = viewModel)
+        }
+
+        // TAB 2: Cấu hình UUID BLE & GATT Explorer
+        if (selectedTab == 2) {
           Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             // Explanation Banner
             Card(

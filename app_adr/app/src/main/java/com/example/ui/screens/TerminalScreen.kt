@@ -34,11 +34,15 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Wifi
+import com.example.wifi.ConnectionMode
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -108,6 +112,9 @@ fun TerminalScreen(
   val history by viewModel.commandHistory.collectAsStateWithLifecycle()
   val autoSaveToDb by viewModel.autoSaveToDb.collectAsStateWithLifecycle()
   val onlyOnUserCommand by viewModel.onlyOnUserCommand.collectAsStateWithLifecycle()
+  val connectionMode by viewModel.connectionMode.collectAsStateWithLifecycle()
+  val blynkStatus by viewModel.blynkDeviceStatus.collectAsStateWithLifecycle()
+  val blynkConfig by viewModel.blynkConfig.collectAsStateWithLifecycle()
 
   val listState = rememberLazyListState()
   var showHistoryDropdown by remember { mutableStateOf(false) }
@@ -148,11 +155,19 @@ fun TerminalScreen(
             modifier = Modifier
               .size(10.dp)
               .background(
-                color = when (connectionStatus) {
-                  ConnectionStatus.CONNECTED -> TerminalMint
-                  ConnectionStatus.CONNECTING, ConnectionStatus.DISCOVERING_SERVICES -> TerminalAmber
-                  ConnectionStatus.SCANNING -> TerminalCyan
-                  ConnectionStatus.DISCONNECTED -> TerminalRed
+                color = when (connectionMode) {
+                  ConnectionMode.BLYNK_CLOUD -> when {
+                    blynkStatus.isConnected -> TerminalMint
+                    blynkStatus.errorMessage != null -> TerminalRed
+                    else -> TerminalAmber
+                  }
+                  ConnectionMode.LOCAL_WIFI -> TerminalCyan
+                  ConnectionMode.BLUETOOTH -> when (connectionStatus) {
+                    ConnectionStatus.CONNECTED -> TerminalMint
+                    ConnectionStatus.CONNECTING, ConnectionStatus.DISCOVERING_SERVICES -> TerminalAmber
+                    ConnectionStatus.SCANNING -> TerminalCyan
+                    ConnectionStatus.DISCONNECTED -> TerminalRed
+                  }
                 },
                 shape = CircleShape
               )
@@ -160,34 +175,42 @@ fun TerminalScreen(
           Spacer(modifier = Modifier.width(8.dp))
           Column {
             Text(
-              text = if (connectionStatus == ConnectionStatus.CONNECTED) {
-                deviceName ?: "ESP32 Device"
-              } else {
-                when (connectionStatus) {
-                  ConnectionStatus.SCANNING -> "Đang quét BLE..."
-                  ConnectionStatus.CONNECTING -> "Đang kết nối..."
-                  ConnectionStatus.DISCOVERING_SERVICES -> "Đang tìm dịch vụ..."
-                  ConnectionStatus.DISCONNECTED -> "Chưa kết nối ESP32"
-                  ConnectionStatus.CONNECTED -> "Đã kết nối"
+              text = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) "WiFi Blynk Cloud" else "Blynk Cloud (Chưa kết nối)"
+                ConnectionMode.LOCAL_WIFI -> "WiFi LAN Cục bộ"
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) {
+                  deviceName ?: "ESP32 Device"
+                } else {
+                  when (connectionStatus) {
+                    ConnectionStatus.SCANNING -> "Đang quét BLE..."
+                    ConnectionStatus.CONNECTING -> "Đang kết nối..."
+                    ConnectionStatus.DISCOVERING_SERVICES -> "Đang tìm dịch vụ..."
+                    ConnectionStatus.DISCONNECTED -> "Chưa kết nối ESP32"
+                    ConnectionStatus.CONNECTED -> "Đã kết nối"
+                  }
                 }
               },
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.Bold,
               maxLines = 1
             )
-            if (connectionStatus == ConnectionStatus.CONNECTED) {
-              Text(
-                text = "${deviceAddress ?: ""} | MTU: $mtu",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-              )
-            } else {
-              Text(
-                text = "Chạm để quét và kết nối",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary
-              )
-            }
+            Text(
+              text = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) {
+                  "ESP32 Online • Ping: ${blynkStatus.pingMs}ms • ${blynkConfig.serverHost}"
+                } else {
+                  "Chạm để cấu hình Token hoặc kiểm tra kết nối"
+                }
+                ConnectionMode.LOCAL_WIFI -> viewModel.localWifiConfig.value.baseUrl
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) {
+                  "${deviceAddress ?: ""} | MTU: $mtu"
+                } else {
+                  "Chạm để quét và kết nối Bluetooth"
+                }
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = if (connectionMode == ConnectionMode.BLYNK_CLOUD && blynkStatus.isConnected) TerminalMint else MaterialTheme.colorScheme.onSurfaceVariant
+            )
           }
         }
 
@@ -197,13 +220,21 @@ fun TerminalScreen(
             modifier = Modifier.testTag("scan_button")
           ) {
             Icon(
-              imageVector = if (connectionStatus == ConnectionStatus.CONNECTED) {
-                Icons.Default.BluetoothConnected
-              } else {
-                Icons.Default.Bluetooth
+              imageVector = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) Icons.Default.CloudDone else Icons.Default.Cloud
+                ConnectionMode.LOCAL_WIFI -> Icons.Default.Wifi
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) {
+                  Icons.Default.BluetoothConnected
+                } else {
+                  Icons.Default.Bluetooth
+                }
               },
-              contentDescription = "Bluetooth",
-              tint = if (connectionStatus == ConnectionStatus.CONNECTED) TerminalMint else MaterialTheme.colorScheme.primary
+              contentDescription = "Connection",
+              tint = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) TerminalMint else TerminalAmber
+                ConnectionMode.LOCAL_WIFI -> TerminalCyan
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) TerminalMint else MaterialTheme.colorScheme.primary
+              }
             )
           }
 
@@ -521,7 +552,11 @@ fun TerminalScreen(
             onValueChange = { viewModel.inputText.value = it },
             placeholder = {
               Text(
-                if (isHexInput) "Nhập mã hex: 0x01 AA FF..." else "Nhập lệnh gửi ESP32...",
+                when {
+                  isHexInput -> "Nhập mã hex: 0x01 AA FF..."
+                  connectionMode == ConnectionMode.BLYNK_CLOUD -> "Lệnh Blynk: V0=1, V1=0, get V5, STATUS..."
+                  else -> "Nhập lệnh gửi ESP32..."
+                },
                 fontSize = 13.sp
               )
             },

@@ -40,4 +40,14 @@ class ExampleUnitTest {
     assertEquals(30.2f, parsed!!.temperature ?: 0f, 0.01f)
     assertEquals(55.4f, parsed.humidity ?: 0f, 0.01f)
   }
+
+  @Test
+  fun testBlynkConfigUrl() {
+    val config = com.example.wifi.BlynkConfig(
+      authToken = "test_token_123",
+      serverHost = "sgp1.blynk.cloud"
+    )
+    assertEquals("https://sgp1.blynk.cloud/external/api", config.baseUrl)
+    assertEquals(com.example.wifi.ConnectionMode.BLYNK_CLOUD.title, "Blynk Cloud (WiFi)")
+  }
 }

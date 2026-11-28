@@ -21,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeveloperMode
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.SettingsInputAntenna
@@ -28,6 +30,8 @@ import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Wifi
+import com.example.wifi.ConnectionMode
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -102,6 +106,8 @@ fun Esp32BleApp(viewModel: MainViewModel) {
   val connectedName by viewModel.connectedDeviceName.collectAsStateWithLifecycle()
   val isSimulator by viewModel.isSimulatorMode.collectAsStateWithLifecycle()
   val dbRecentLogs by viewModel.dbRecentLogs.collectAsStateWithLifecycle()
+  val connectionMode by viewModel.connectionMode.collectAsStateWithLifecycle()
+  val blynkStatus by viewModel.blynkDeviceStatus.collectAsStateWithLifecycle()
 
   // Handle system back button when on sub-tabs
   BackHandler(enabled = selectedTabIndex != 0) {
@@ -120,24 +126,40 @@ fun Esp32BleApp(viewModel: MainViewModel) {
               modifier = Modifier
                 .size(9.dp)
                 .background(
-                  color = when (connectionStatus) {
-                    ConnectionStatus.CONNECTED -> TerminalMint
-                    ConnectionStatus.CONNECTING, ConnectionStatus.DISCOVERING_SERVICES -> TerminalAmber
-                    ConnectionStatus.SCANNING -> TerminalCyan
-                    ConnectionStatus.DISCONNECTED -> TerminalRed
+                  color = when (connectionMode) {
+                    ConnectionMode.BLYNK_CLOUD -> when {
+                      blynkStatus.isConnected -> TerminalMint
+                      blynkStatus.errorMessage != null -> TerminalRed
+                      else -> TerminalAmber
+                    }
+                    ConnectionMode.LOCAL_WIFI -> TerminalCyan
+                    ConnectionMode.BLUETOOTH -> when (connectionStatus) {
+                      ConnectionStatus.CONNECTED -> TerminalMint
+                      ConnectionStatus.CONNECTING, ConnectionStatus.DISCOVERING_SERVICES -> TerminalAmber
+                      ConnectionStatus.SCANNING -> TerminalCyan
+                      ConnectionStatus.DISCONNECTED -> TerminalRed
+                    }
                   },
                   shape = CircleShape
                 )
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-              text = "ESP32 BLE",
+              text = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) "ESP32 Blynk WiFi" else "Blynk Cloud"
+                ConnectionMode.LOCAL_WIFI -> "ESP32 WiFi LAN"
+                ConnectionMode.BLUETOOTH -> "ESP32 BLE"
+              },
               fontWeight = FontWeight.Bold,
-              fontSize = 17.sp,
-              color = TerminalCyan,
+              fontSize = 16.sp,
+              color = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) TerminalMint else TerminalAmber
+                ConnectionMode.LOCAL_WIFI -> TerminalCyan
+                ConnectionMode.BLUETOOTH -> TerminalCyan
+              },
               fontFamily = FontFamily.Monospace
             )
-            if (isSimulator) {
+            if (isSimulator && connectionMode == ConnectionMode.BLUETOOTH) {
               Spacer(modifier = Modifier.width(6.dp))
               Box(
                 modifier = Modifier
@@ -150,31 +172,41 @@ fun Esp32BleApp(viewModel: MainViewModel) {
           }
         },
         actions = {
-          // Toggle simulator mode button
-          IconButton(
-            onClick = { viewModel.toggleSimulatorMode(!isSimulator) },
-            modifier = Modifier.testTag("toggle_simulator_mode_button")
-          ) {
-            Icon(
-              imageVector = Icons.Default.DeveloperMode,
-              contentDescription = "Simulator Mode",
-              tint = if (isSimulator) TerminalAmber else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+          // Toggle simulator mode button (only relevant in BLE mode)
+          if (connectionMode == ConnectionMode.BLUETOOTH) {
+            IconButton(
+              onClick = { viewModel.toggleSimulatorMode(!isSimulator) },
+              modifier = Modifier.testTag("toggle_simulator_mode_button")
+            ) {
+              Icon(
+                imageVector = Icons.Default.DeveloperMode,
+                contentDescription = "Simulator Mode",
+                tint = if (isSimulator) TerminalAmber else MaterialTheme.colorScheme.onSurfaceVariant
+              )
+            }
           }
 
           // Scan / Connect dialog trigger
           IconButton(
             onClick = { showScanDialog = true },
-            modifier = Modifier.testTag("top_bar_bluetooth_button")
+            modifier = Modifier.testTag("top_bar_connection_button")
           ) {
             Icon(
-              imageVector = if (connectionStatus == ConnectionStatus.CONNECTED) {
-                Icons.Default.BluetoothConnected
-              } else {
-                Icons.Default.Bluetooth
+              imageVector = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) Icons.Default.CloudDone else Icons.Default.Cloud
+                ConnectionMode.LOCAL_WIFI -> Icons.Default.Wifi
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) {
+                  Icons.Default.BluetoothConnected
+                } else {
+                  Icons.Default.Bluetooth
+                }
               },
-              contentDescription = "Bluetooth Status",
-              tint = if (connectionStatus == ConnectionStatus.CONNECTED) TerminalMint else TerminalCyan
+              contentDescription = "Connection Status",
+              tint = when (connectionMode) {
+                ConnectionMode.BLYNK_CLOUD -> if (blynkStatus.isConnected) TerminalMint else TerminalAmber
+                ConnectionMode.LOCAL_WIFI -> TerminalCyan
+                ConnectionMode.BLUETOOTH -> if (connectionStatus == ConnectionStatus.CONNECTED) TerminalMint else TerminalCyan
+              }
             )
           }
         },
