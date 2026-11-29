@@ -1,17 +1,8 @@
 package com.example.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,420 +13,182 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Storage
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.DirectionsRun
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.data.local.LogEntry
-import com.example.ui.theme.TerminalAmber
-import com.example.ui.theme.TerminalCyan
-import com.example.ui.theme.TerminalDarkBg
-import com.example.ui.theme.TerminalDarkCard
-import com.example.ui.theme.TerminalMint
-import com.example.ui.theme.TerminalRed
-import com.example.ui.theme.TextRxGreen
-import com.example.ui.theme.TextSysBlue
-import com.example.ui.theme.TextTxAmber
+import com.example.ui.components.EmptyState
+import com.example.ui.components.IconBadge
+import com.example.ui.components.StatusChip
+import com.example.ui.components.formatTime
+import com.example.ui.components.timeAgo
+import com.example.ui.theme.LampOn
+import com.example.ui.theme.StatusOffline
+import com.example.ui.theme.StatusOnline
 import com.example.viewmodel.MainViewModel
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
+/** Bộ lọc nhật ký */
+private enum class LogFilter(val label: String) { ALL("Tất cả"), LED("Đèn"), MOTION("Chuyển động") }
+
+/** Một dòng hiển thị chung cho cả log cloud và log trong máy */
+private data class LogRow(val time: Long, val title: String, val subtitle: String, val icon: ImageVector, val color: Color)
+
+/**
+ * Tab "Nhật ký":
+ *  - "Cloud": bảng system_logs trên Supabase (được lưu đệm trong Room nên mất mạng vẫn xem được)
+ *  - "Trong máy": sự kiện điện thoại nhận trực tiếp qua BLE
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LogsScreen(
-  viewModel: MainViewModel,
-  modifier: Modifier = Modifier
-) {
-  val context = LocalContext.current
-  val dbLogs by viewModel.dbRecentLogs.collectAsStateWithLifecycle()
-  val sessions by viewModel.sessionSummaries.collectAsStateWithLifecycle()
+fun LogsScreen(vm: MainViewModel) {
+  val cloud by vm.cloudLogs.collectAsStateWithLifecycle()
+  val local by vm.localEvents.collectAsStateWithLifecycle()
+  val isOnline by vm.isOnline.collectAsStateWithLifecycle()
+  val sync by vm.sync.collectAsStateWithLifecycle()
+  var tab by remember { mutableIntStateOf(0) }
+  var filter by remember { mutableStateOf(LogFilter.ALL) }
 
-  var selectedSession by remember { mutableStateOf<String?>(null) }
-  var searchQuery by remember { mutableStateOf("") }
-  var filterDirection by remember { mutableStateOf("ALL") }
-  var showConfirmClearDialog by remember { mutableStateOf(false) }
-  var showSessionDropdown by remember { mutableStateOf(false) }
-
-  val filteredLogs = remember(dbLogs, selectedSession, searchQuery, filterDirection) {
-    dbLogs.filter { log ->
-      val sessionMatch = selectedSession == null || log.sessionId == selectedSession
-      val dirMatch = when (filterDirection) {
-        "RX" -> log.direction == "RX"
-        "TX" -> log.direction == "TX"
-        else -> true
+  // Chuyển dữ liệu về dạng LogRow và áp dụng bộ lọc
+  val rows: List<LogRow> = if (tab == 0) {
+    cloud.filter {
+      when (filter) {
+        LogFilter.ALL -> true
+        LogFilter.LED -> it.nodeName.contains("NODE_A", true)
+        LogFilter.MOTION -> it.eventType.contains("MOTION", true)
       }
-      val queryMatch = searchQuery.isEmpty() ||
-        log.message.contains(searchQuery, ignoreCase = true) ||
-        log.hexData.contains(searchQuery, ignoreCase = true) ||
-        log.deviceName.contains(searchQuery, ignoreCase = true)
-
-      sessionMatch && dirMatch && queryMatch
+    }.map {
+      val motion = it.eventType.contains("MOTION", true)
+      LogRow(
+        it.displayTime, it.message.ifBlank { it.eventType }, "${it.nodeName} · ${it.eventType}",
+        if (motion) Icons.Filled.DirectionsRun else Icons.Filled.Lightbulb,
+        if (motion) StatusOffline else LampOn
+      )
+    }
+  } else {
+    local.filter {
+      when (filter) {
+        LogFilter.ALL -> true
+        LogFilter.LED -> it.type != "MOTION"
+        LogFilter.MOTION -> it.type == "MOTION"
+      }
+    }.map {
+      val (icon, color) = when (it.type) {
+        "MOTION" -> Icons.Filled.DirectionsRun to StatusOffline
+        "ACK" -> Icons.Filled.TaskAlt to StatusOnline
+        "ERROR" -> Icons.Filled.ErrorOutline to StatusOffline
+        else -> Icons.Filled.Send to MaterialTheme.colorScheme.primary
+      }
+      LogRow(it.timestamp, it.message, "${it.type}${if (it.source.isNotBlank()) " · ${it.source}" else ""}", icon, color)
     }
   }
 
-  val dateFormatter = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
-
-  Column(
-    modifier = modifier
-      .fillMaxSize()
-      .background(TerminalDarkBg)
-      .padding(16.dp),
-    verticalArrangement = Arrangement.spacedBy(14.dp)
-  ) {
-    // Header
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Column {
-        Text(
-          text = "Cơ Sở Dữ Liệu Nhật Ký",
-          style = MaterialTheme.typography.titleLarge,
-          fontWeight = FontWeight.Bold,
-          color = MaterialTheme.colorScheme.onBackground
-        )
-        Text(
-          text = "Lưu trữ SQLite cục bộ với Room Database",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-      }
-
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        // Export CSV button
-        IconButton(
-          onClick = {
-            if (filteredLogs.isEmpty()) {
-              Toast.makeText(context, "Không có nhật ký nào để xuất", Toast.LENGTH_SHORT).show()
-              return@IconButton
-            }
-            val csv = viewModel.exportDatabaseLogsCsv(filteredLogs)
-            val sendIntent = Intent().apply {
-              action = Intent.ACTION_SEND
-              putExtra(Intent.EXTRA_TEXT, csv)
-              type = "text/csv"
-            }
-            val shareIntent = Intent.createChooser(sendIntent, "Chia sẻ tệp CSV Nhật ký")
-            context.startActivity(shareIntent)
-          },
-          modifier = Modifier.testTag("export_csv_button")
-        ) {
-          Icon(Icons.Default.Share, contentDescription = "Export CSV", tint = TerminalCyan)
-        }
-
-        // Clear DB button
-        IconButton(
-          onClick = { showConfirmClearDialog = true },
-          modifier = Modifier.testTag("clear_db_button")
-        ) {
-          Icon(Icons.Default.DeleteSweep, contentDescription = "Clear DB", tint = TerminalRed)
-        }
-      }
-    }
-
-    // Database Metrics Banner
-    Card(
-      colors = CardDefaults.cardColors(containerColor = TerminalDarkCard),
-      shape = RoundedCornerShape(14.dp),
-      modifier = Modifier.fillMaxWidth()
-    ) {
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
+  Column(Modifier.fillMaxSize()) {
+    // ---- Tiêu đề + trạng thái mạng + nút tải lại
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 16.dp),
+      verticalAlignment = Alignment.CenterVertically) {
+      Column(Modifier.weight(1f)) {
+        Text("Nhật ký hệ thống", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-          Box(
-            modifier = Modifier
-              .size(40.dp)
-              .background(TerminalMint.copy(alpha = 0.2f), RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center
-          ) {
-            Icon(Icons.Default.Storage, contentDescription = null, tint = TerminalMint)
-          }
-          Spacer(modifier = Modifier.width(12.dp))
-          Column {
-            Text(
-              text = "Tổng số bản ghi: ${dbLogs.size}",
-              fontWeight = FontWeight.Bold,
-              fontSize = 14.sp
-            )
-            Text(
-              text = "Phiên hoạt động: ${sessions.size} phiên ghi",
-              fontSize = 12.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-          }
+          StatusChip(if (isOnline) "Trực tuyến" else "Ngoại tuyến", if (isOnline) StatusOnline else StatusOffline)
+          Spacer(Modifier.width(8.dp))
+          Text("Đồng bộ: ${timeAgo(sync.lastSuccess)}", style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-
-        // Session Selector Button
-        Box {
-          OutlinedButton(
-            onClick = { showSessionDropdown = true },
-            shape = RoundedCornerShape(10.dp)
-          ) {
-            Text(
-              text = if (selectedSession == null) "Tất cả phiên" else "Phiên: $selectedSession",
-              fontSize = 11.sp,
-              maxLines = 1
-            )
-          }
-
-          DropdownMenu(
-            expanded = showSessionDropdown,
-            onDismissRequest = { showSessionDropdown = false }
-          ) {
-            DropdownMenuItem(
-              text = { Text("Tất cả phiên") },
-              onClick = {
-                selectedSession = null
-                showSessionDropdown = false
-              }
-            )
-            sessions.forEach { s ->
-              DropdownMenuItem(
-                text = { Text("${s.sessionId} (${s.entryCount} bản ghi)") },
-                onClick = {
-                  selectedSession = s.sessionId
-                  showSessionDropdown = false
-                }
-              )
-            }
-          }
+      }
+      if (sync.isSyncing) {
+        CircularProgressIndicator(Modifier.size(24.dp).padding(end = 8.dp), strokeWidth = 2.dp)
+      } else {
+        IconButton(onClick = { vm.refreshCloudLogs() }, enabled = isOnline) {
+          Icon(Icons.Filled.Refresh, contentDescription = "Tải lại")
         }
       }
     }
+    if (!isOnline && tab == 0) {
+      Text("Đang hiển thị dữ liệu lưu tạm trong máy. Sẽ tự cập nhật khi có mạng.",
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+    }
 
-    // Search and Filter Bar
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    // ---- Chọn nguồn nhật ký
+    TabRow(selectedTabIndex = tab, modifier = Modifier.padding(top = 8.dp)) {
+      Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Cloud (${cloud.size})") })
+      Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Trong máy (${local.size})") })
+    }
+
+    // ---- Bộ lọc
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      LogFilter.entries.forEach { f ->
+        FilterChip(selected = filter == f, onClick = { filter = f }, label = { Text(f.label) })
+      }
+    }
+
+    // ---- Danh sách
+    LazyColumn(
+      contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-      OutlinedTextField(
-        value = searchQuery,
-        onValueChange = { searchQuery = it },
-        placeholder = { Text("Tìm kiếm nội dung nhật ký...", fontSize = 12.sp) },
-        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
-        trailingIcon = {
-          if (searchQuery.isNotEmpty()) {
-            IconButton(onClick = { searchQuery = "" }) {
-              Icon(Icons.Default.Clear, contentDescription = "Clear", modifier = Modifier.size(16.dp))
-            }
-          }
-        },
-        modifier = Modifier.weight(1f),
-        singleLine = true,
-        shape = RoundedCornerShape(10.dp)
-      )
-
-      Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        listOf("ALL" to "Tất cả", "RX" to "RX", "TX" to "TX").forEach { (dir, label) ->
-          FilterChip(
-            selected = filterDirection == dir,
-            onClick = { filterDirection = dir },
-            label = { Text(label, fontSize = 11.sp) },
-            colors = FilterChipDefaults.filterChipColors(
-              selectedContainerColor = when (dir) {
-                "RX" -> TerminalMint.copy(alpha = 0.25f)
-                "TX" -> TerminalAmber.copy(alpha = 0.25f)
-                else -> TerminalCyan.copy(alpha = 0.25f)
-              }
-            )
+      if (rows.isEmpty()) {
+        item {
+          EmptyState(
+            if (tab == 0 && !isOnline) Icons.Filled.CloudOff else Icons.Filled.Inbox,
+            if (tab == 0) "Chưa có nhật ký trên cloud" else "Chưa có sự kiện nào trong máy"
           )
         }
-      }
-    }
-
-    // Log list
-    Card(
-      colors = CardDefaults.cardColors(containerColor = TerminalDarkCard),
-      shape = RoundedCornerShape(16.dp),
-      modifier = Modifier
-        .fillMaxWidth()
-        .weight(1f)
-    ) {
-      if (filteredLogs.isEmpty()) {
-        Box(
-          modifier = Modifier.fillMaxSize(),
-          contentAlignment = Alignment.Center
-        ) {
-          Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-              text = "Không có nhật ký nào phù hợp",
-              fontSize = 13.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-              text = "Dữ liệu BLE gửi/nhận sẽ tự động được ghi lại tại đây",
-              fontSize = 11.sp,
-              color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-            )
-          }
-        }
       } else {
-        LazyColumn(
-          modifier = Modifier
-            .fillMaxSize()
-            .padding(8.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-          items(filteredLogs, key = { it.id }) { log ->
-            LogItemCard(
-              log = log,
-              dateFormatter = dateFormatter,
-              onCopy = {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Log entry", log.message))
-                Toast.makeText(context, "Đã sao chép vào bộ nhớ tạm", Toast.LENGTH_SHORT).show()
-              }
-            )
-          }
-        }
+        items(rows) { r -> LogItem(r) }
       }
     }
-  }
-
-  // Clear DB Confirmation Dialog
-  if (showConfirmClearDialog) {
-    AlertDialog(
-      onDismissRequest = { showConfirmClearDialog = false },
-      title = { Text("Xoá toàn bộ cơ sở dữ liệu?") },
-      text = { Text("Hành động này sẽ xoá vĩnh viễn tất cả nhật ký BLE đã thu thập trong cơ sở dữ liệu Room.") },
-      confirmButton = {
-        Button(
-          onClick = {
-            viewModel.clearDatabase()
-            showConfirmClearDialog = false
-          },
-          colors = ButtonDefaults.buttonColors(containerColor = TerminalRed)
-        ) {
-          Text("Xoá tất cả")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showConfirmClearDialog = false }) {
-          Text("Huỷ")
-        }
-      }
-    )
   }
 }
 
+/** Thẻ hiển thị một dòng nhật ký */
 @Composable
-fun LogItemCard(
-  log: LogEntry,
-  dateFormatter: SimpleDateFormat,
-  onCopy: () -> Unit
-) {
-  val (color, prefix) = when (log.direction) {
-    "RX" -> TextRxGreen to "RX"
-    "TX" -> TextTxAmber to "TX"
-    else -> TextSysBlue to "SYS"
-  }
-
+private fun LogItem(r: LogRow) {
   Card(
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    shape = RoundedCornerShape(10.dp),
-    modifier = Modifier
-      .fillMaxWidth()
-      .clickable { onCopy() }
+    shape = RoundedCornerShape(14.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
   ) {
-    Column(modifier = Modifier.padding(10.dp)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Box(
-            modifier = Modifier
-              .background(color.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
-              .padding(horizontal = 6.dp, vertical = 2.dp)
-          ) {
-            Text(
-              text = prefix,
-              color = color,
-              fontWeight = FontWeight.Bold,
-              fontSize = 11.sp,
-              fontFamily = FontFamily.Monospace
-            )
-          }
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = log.deviceName.ifBlank { "ESP32" },
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface
-          )
-        }
-
-        Text(
-          text = dateFormatter.format(Date(log.timestamp)),
-          fontSize = 10.sp,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          fontFamily = FontFamily.Monospace
-        )
+    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+      IconBadge(r.icon, r.color, size = 34)
+      Spacer(Modifier.width(12.dp))
+      Column(Modifier.weight(1f)) {
+        Text(r.title, style = MaterialTheme.typography.bodyLarge)
+        Text(r.subtitle, style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
-
-      Spacer(modifier = Modifier.height(4.dp))
-
-      Text(
-        text = log.message.trimEnd(),
-        fontSize = 12.sp,
-        fontFamily = FontFamily.Monospace,
-        color = Color(0xFFF1F5F9)
-      )
-
-      if (log.hexData.isNotEmpty()) {
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-          text = "HEX: ${log.hexData}",
-          fontSize = 10.sp,
-          fontFamily = FontFamily.Monospace,
-          color = Color(0xFF94A3B8)
-        )
-      }
+      Spacer(Modifier.width(8.dp))
+      Text(formatTime(r.time), style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
   }
 }

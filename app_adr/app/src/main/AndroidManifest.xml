@@ -20,6 +20,9 @@
     <!-- Vibration for tactile feedback -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Android 13+: hiển thị thông báo khi có chuyển động -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Hardware BLE and Bluetooth features -->
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />

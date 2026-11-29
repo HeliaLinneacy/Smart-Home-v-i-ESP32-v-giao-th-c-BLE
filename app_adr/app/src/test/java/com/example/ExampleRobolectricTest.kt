@@ -8,28 +8,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+/** Kiểm thử chạy trên Robolectric: đọc tài nguyên của app. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ExampleRobolectricTest {
-
   @Test
-  fun `read string from context`() {
+  fun `ten app dung`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val appName = context.getString(R.string.app_name)
-    assertEquals("ESP32 BLE Terminal", appName)
-  }
-
-  @Test
-  fun `test toggle device switch`() {
-    val application = ApplicationProvider.getApplicationContext<android.app.Application>()
-    val vm = com.example.viewmodel.MainViewModel(application)
-    val testSw = com.example.data.local.DeviceSwitch(
-      id = 1L,
-      name = "Relay 1",
-      onCommand = "RELAY:1:ON\n",
-      offCommand = "RELAY:1:OFF\n",
-      isOn = false
-    )
-    vm.toggleDeviceSwitch(testSw)
+    assertEquals("BLE IoT Controller", context.getString(R.string.app_name))
   }
 }
