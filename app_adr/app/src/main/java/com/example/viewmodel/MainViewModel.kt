@@ -4,844 +4,426 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ble.BleManager
-import com.example.ble.BlePacket
 import com.example.ble.ConnectionStatus
 import com.example.ble.DiscoveredDevice
+import com.example.data.AppSettings
+import com.example.data.MotionNotifier
+import com.example.data.NetworkMonitor
+import com.example.data.SettingsStore
 import com.example.data.local.AppDatabase
-import com.example.data.local.CustomButton
-import com.example.data.local.DeviceSwitch
-import com.example.data.local.LogEntry
-import com.example.data.local.SessionSummary
-import com.example.data.model.MetricPoint
-import com.example.data.model.ParsedTelemetry
-import com.example.data.model.TelemetryParser
-import com.example.data.repository.BleRepository
-import com.example.wifi.BlynkConfig
-import com.example.wifi.BlynkDeviceStatus
+import com.example.data.local.CloudLog
+import com.example.data.local.LocalEvent
+import com.example.data.remote.SupabaseApi
 import com.example.wifi.BlynkManager
-import com.example.wifi.ConnectionMode
-import com.example.wifi.LocalWifiConfig
+import com.example.wifi.BlynkStatus
+import com.example.wifi.ControlChannel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
-data class TerminalDisplayItem(
-  val id: Long,
-  val timestamp: Long,
-  val formattedTime: String,
-  val direction: String, // "RX", "TX", "SYS"
-  val text: String,
-  val hex: String
+/** Thông tin một đèn để vẽ lên giao diện. */
+data class LedUi(
+  val number: Int,          // 1..4
+  val gpio: Int,            // Chân GPIO trên Node A
+  val isOn: Boolean?,       // null = chưa biết trạng thái
+  val isPending: Boolean    // Đang chờ thiết bị xác nhận lệnh
 )
 
+/** Một lần phát hiện chuyển động (gộp từ BLE và từ nhật ký đám mây). */
+data class MotionAlert(val id: Long, val time: Long, val source: String)
+
+/** Trạng thái đồng bộ nhật ký từ Supabase về điện thoại. */
+data class SyncUi(
+  val isSyncing: Boolean = false,
+  val lastSuccess: Long = 0L,
+  val error: String? = null
+)
+
+/**
+ * ViewModel duy nhất của app: giữ trạng thái, nhận dữ liệu BLE, gọi Blynk/Supabase.
+ * Giao diện chỉ đọc StateFlow và gọi các hàm public bên dưới.
+ */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-  val database = AppDatabase.getDatabase(application)
-  val repository = BleRepository(database)
+  // ---------------------------------------------------------------- thành phần
+  private val db = AppDatabase.getDatabase(application)
+  private val localDao = db.localEventDao()
+  private val cloudDao = db.cloudLogDao()
+  private val settingsStore = SettingsStore(application)
+  private val network = NetworkMonitor(application)
+  private val notifier = MotionNotifier(application)
+  private val supabase = SupabaseApi()
+  private val blynk = BlynkManager()
   val bleManager = BleManager(application)
-  val blynkManager = BlynkManager(application)
 
-  // Active Connection Mode (BLE, Blynk Cloud WiFi, Local WiFi)
-  val connectionMode = MutableStateFlow(ConnectionMode.BLUETOOTH)
-
-  // Blynk Cloud & WiFi States
-  val blynkConfig: StateFlow<BlynkConfig> = blynkManager.blynkConfig
-  val localWifiConfig: StateFlow<LocalWifiConfig> = blynkManager.localWifiConfig
-  val blynkDeviceStatus: StateFlow<BlynkDeviceStatus> = blynkManager.deviceStatus
-  val blynkCachedPins: StateFlow<Map<String, String>> = blynkManager.cachedPinValues
-  val isBlynkPolling: StateFlow<Boolean> = blynkManager.isPolling
-
+  // ---------------------------------------------------------------- trạng thái chung
+  val settings: StateFlow<AppSettings> = settingsStore.settings
+  val isOnline: StateFlow<Boolean> = network.isOnline
   val connectionStatus: StateFlow<ConnectionStatus> = bleManager.connectionStatus
-  val connectedDeviceName: StateFlow<String?> = bleManager.connectedDeviceName
-  val connectedDeviceAddress: StateFlow<String?> = bleManager.connectedDeviceAddress
-  val discoveredDevices: StateFlow<List<DiscoveredDevice>> = bleManager.discoveredDevices
-  val mtuSize: StateFlow<Int> = bleManager.mtuSize
-  val isSimulatorMode: StateFlow<Boolean> = bleManager.isSimulatorMode
-  val discoveredGattServices = bleManager.discoveredGattServices
-  val activeServiceUuid = bleManager.activeServiceUuid
-  val activeRxUuid = bleManager.activeRxUuid
-  val activeTxUuid = bleManager.activeTxUuid
-  val connectedDeviceType = bleManager.connectedDeviceType
+  val connectedName: StateFlow<String?> = bleManager.connectedDeviceName
 
-  // Terminal UI States
-  private val _terminalItems = MutableStateFlow<List<TerminalDisplayItem>>(emptyList())
-  val terminalItems: StateFlow<List<TerminalDisplayItem>> = _terminalItems.asStateFlow()
-
-  val autoScroll = MutableStateFlow(true)
-  val displayHex = MutableStateFlow(false)
-  val showTimestamps = MutableStateFlow(true)
-  val filterDirection = MutableStateFlow("ALL") // "ALL", "RX", "TX"
-  val filterQuery = MutableStateFlow("")
-  val newlineSetting = MutableStateFlow("\r\n") // "\r\n", "\n", "\r", ""
-  val isHexInput = MutableStateFlow(false)
-  val inputText = MutableStateFlow("")
-  val autoSaveToDb = MutableStateFlow(true)
-  val onlyOnUserCommand = MutableStateFlow(true) // Only display and log to DB when user sends command
-  private var lastUserCommandTimestamp = 0L
-  private val commandResponseWindowMs = 6000L
-
-  val commandHistory = MutableStateFlow(
-    listOf("STATUS", "LED:ON", "LED:OFF", "RELAY:1:TOGGLE", "RELAY:2:TOGGLE", "GET:DATA", "RESET")
-  )
-
-  // Remote Control States
-  val customButtons: StateFlow<List<CustomButton>> = repository.customButtons
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-  val deviceSwitches: StateFlow<List<DeviceSwitch>> = repository.deviceSwitches
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-  val relay1State = MutableStateFlow(false)
-  val relay2State = MutableStateFlow(false)
-  val ledState = MutableStateFlow(false)
-  val buzzerState = MutableStateFlow(false)
-  val pwmValue = MutableStateFlow(128f)
-  val servoValue = MutableStateFlow(90f)
-
-  // Periodic sender
-  val isRepeating = MutableStateFlow(false)
-  val repeatCommand = MutableStateFlow("STATUS")
-  val repeatIntervalMs = MutableStateFlow(2000L)
-  private var repeatJob: Job? = null
-
-  // Telemetry & Sensor States
-  private val _latestTelemetry = MutableStateFlow<ParsedTelemetry?>(null)
-  val latestTelemetry: StateFlow<ParsedTelemetry?> = _latestTelemetry.asStateFlow()
-
-  private val _temperatureHistory = MutableStateFlow<List<MetricPoint>>(emptyList())
-  val temperatureHistory: StateFlow<List<MetricPoint>> = _temperatureHistory.asStateFlow()
-
-  private val _humidityHistory = MutableStateFlow<List<MetricPoint>>(emptyList())
-  val humidityHistory: StateFlow<List<MetricPoint>> = _humidityHistory.asStateFlow()
-
-  private val _voltageHistory = MutableStateFlow<List<MetricPoint>>(emptyList())
-  val voltageHistory: StateFlow<List<MetricPoint>> = _voltageHistory.asStateFlow()
-
-  private val _telemetryList = MutableStateFlow<List<ParsedTelemetry>>(emptyList())
-  val telemetryList: StateFlow<List<ParsedTelemetry>> = _telemetryList.asStateFlow()
-
-  // Database Logs State
-  val dbRecentLogs: StateFlow<List<LogEntry>> = repository.recentLogs
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-  val sessionSummaries: StateFlow<List<SessionSummary>> = repository.sessionSummaries
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-  val currentSessionId: String
-    get() = repository.currentSessionId
-
-  // Filtered terminal items
-  val filteredTerminalItems: StateFlow<List<TerminalDisplayItem>> = combine(
-    _terminalItems,
-    filterDirection,
-    filterQuery
-  ) { items, direction, query ->
-    items.filter { item ->
-      val matchesDir = when (direction) {
-        "RX" -> item.direction == "RX"
-        "TX" -> item.direction == "TX"
-        else -> true
-      }
-      val matchesQuery = query.isEmpty() ||
-        item.text.contains(query, ignoreCase = true) ||
-        item.hex.contains(query, ignoreCase = true)
-      matchesDir && matchesQuery
+  /** Danh sách thiết bị quét được: Node S, Node A lên đầu; bỏ thiết bị không phải ESP32. */
+  val devices: StateFlow<List<DiscoveredDevice>> = bleManager.discoveredDevices
+    .map { list ->
+      list.filter { it.isEsp32 || isProjectNode(it.name) }
+        .sortedWith(compareByDescending<DiscoveredDevice> { isProjectNode(it.name) }.thenByDescending { it.rssi })
     }
-  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-  private val timeFormatter = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
-  private var itemCounter = 0L
+  private val _ledStates = MutableStateFlow<List<Boolean?>>(listOf(null, null, null, null))
+  private val _pending = MutableStateFlow<Set<Int>>(emptySet())
+  val leds: StateFlow<List<LedUi>> = combine(_ledStates, _pending) { states, pending ->
+    LED_GPIOS.mapIndexed { i, gpio -> LedUi(i + 1, gpio, states[i], (i + 1) in pending) }
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+  private val _blynkStatus = MutableStateFlow(BlynkStatus())
+  val blynkStatus: StateFlow<BlynkStatus> = _blynkStatus.asStateFlow()
+
+  private val _nodeSPending = MutableStateFlow<Int?>(null)   // Số log Node S chưa đẩy được lên CSDL
+  val nodeSPending: StateFlow<Int?> = _nodeSPending.asStateFlow()
+
+  private val _reconnecting = MutableStateFlow(false)
+  val reconnecting: StateFlow<Boolean> = _reconnecting.asStateFlow()
+
+  /** Kênh điều khiển đang dùng: ưu tiên BLE, không có BLE thì dùng Blynk. */
+  val channel: StateFlow<ControlChannel> = combine(connectionStatus, _blynkStatus, settings) { st, bs, s ->
+    when {
+      st == ConnectionStatus.CONNECTED -> ControlChannel.BLE
+      s.blynkToken.isNotBlank() && bs.reachable -> ControlChannel.BLYNK
+      else -> ControlChannel.NONE
+    }
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, ControlChannel.NONE)
+
+  // ---------------------------------------------------------------- nhật ký
+  val cloudLogs: StateFlow<List<CloudLog>> = cloudDao.observeRecent(300)
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+  val localEvents: StateFlow<List<LocalEvent>> = localDao.observeRecent(300)
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  private val _sync = MutableStateFlow(SyncUi())
+  val sync: StateFlow<SyncUi> = _sync.asStateFlow()
+
+  /** Danh sách cảnh báo: gộp cảnh báo BLE và bản ghi MOTION_DETECTED trên đám mây, bỏ trùng. */
+  val motionAlerts: StateFlow<List<MotionAlert>> =
+    combine(localDao.observeMotions(200), cloudDao.observeRecent(500)) { local, cloud ->
+      val all = local.map { MotionAlert(it.refId, it.timestamp, "Bluetooth") } +
+        cloud.filter { it.eventType == "MOTION_DETECTED" }
+          .map { MotionAlert(parseRefId(it.message), it.displayTime, "Đám mây") }
+      val merged = ArrayList<MotionAlert>()
+      for (a in all.sortedByDescending { it.time }) {
+        // Cùng mã sự kiện và cách nhau dưới 10 phút => cùng một lần chuyển động
+        if (merged.none { it.id == a.id && abs(it.time - a.time) < 10 * 60_000L }) merged.add(a)
+      }
+      merged
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+  private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+  val messages: SharedFlow<String> = _messages.asSharedFlow()   // Thông báo ngắn (Snackbar)
+
+  private var userDisconnected = false
+  private var reconnectJob: Job? = null
+  private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
   init {
-    viewModelScope.launch {
-      repository.ensureDefaults()
-    }
-
-    // Collect incoming packets from BLE manager
+    // 1. Nhận dữ liệu BLE (Notify) từ Node A / Node S
     viewModelScope.launch {
       bleManager.incomingPackets.collect { packet ->
-        handleBlePacket(packet)
+        if (packet.direction == "RX") packet.text.split('\n', '\r').forEach { handleLine(it.trim()) }
       }
     }
-
-    // Network & Blynk packet handler
-    blynkManager.onPacketReceived = { direction, text, isError ->
-      handleNetworkPacket(direction, text, isError)
-    }
-
-    // Observe Blynk cached pin changes to update Telemetry & Relay states
+    // 2. Theo dõi trạng thái kết nối: vừa kết nối thì hỏi trạng thái, bị rớt thì tự kết nối lại
     viewModelScope.launch {
-      blynkManager.cachedPinValues.collect { pins ->
-        handleBlynkPinUpdates(pins)
+      var previous = ConnectionStatus.DISCONNECTED
+      connectionStatus.collect { now ->
+        if (now == ConnectionStatus.CONNECTED && previous != ConnectionStatus.CONNECTED) onConnected()
+        if (now == ConnectionStatus.DISCONNECTED && previous == ConnectionStatus.CONNECTED) onDisconnected()
+        previous = now
       }
     }
-  }
-
-  private fun handleNetworkPacket(direction: String, text: String, isError: Boolean = false) {
-    itemCounter++
-    val now = System.currentTimeMillis()
-    val timeStr = timeFormatter.format(Date(now))
-    val item = TerminalDisplayItem(
-      id = itemCounter,
-      timestamp = now,
-      formattedTime = timeStr,
-      direction = direction,
-      text = text,
-      hex = ""
-    )
-
-    val current = _terminalItems.value.toMutableList()
-    if (current.size >= 1000) {
-      current.removeAt(0)
-    }
-    current.add(item)
-    _terminalItems.value = current
-
-    if (autoSaveToDb.value && direction != "SYS") {
-      viewModelScope.launch {
-        val devName = when (connectionMode.value) {
-          ConnectionMode.BLYNK_CLOUD -> "ESP32 (Blynk Cloud)"
-          ConnectionMode.LOCAL_WIFI -> "ESP32 (${localWifiConfig.value.ipAddress})"
-          ConnectionMode.BLUETOOTH -> connectedDeviceName.value ?: "ESP32"
-        }
-        val devAddr = when (connectionMode.value) {
-          ConnectionMode.BLYNK_CLOUD -> blynkConfig.value.serverHost
-          ConnectionMode.LOCAL_WIFI -> localWifiConfig.value.baseUrl
-          ConnectionMode.BLUETOOTH -> connectedDeviceAddress.value ?: ""
-        }
-        repository.insertLog(
-          direction = direction,
-          message = text,
-          hexData = "",
-          deviceName = devName,
-          deviceAddress = devAddr,
-          tag = if (direction == "RX") "WIFI_DATA" else "WIFI_CMD"
-        )
-      }
-    }
-  }
-
-  private fun handleBlynkPinUpdates(pins: Map<String, String>) {
-    if (pins.isEmpty()) return
-    val config = blynkConfig.value
-    val now = System.currentTimeMillis()
-
-    val tempStr = pins[config.tempPin.uppercase()] ?: pins[config.tempPin.lowercase()]
-    val humStr = pins[config.humidityPin.uppercase()] ?: pins[config.humidityPin.lowercase()]
-    val voltStr = pins[config.voltagePin.uppercase()] ?: pins[config.voltagePin.lowercase()]
-
-    val temp = tempStr?.toFloatOrNull()
-    val hum = humStr?.toFloatOrNull()
-    val volt = voltStr?.toFloatOrNull()
-
-    val r1Str = pins[config.relay1Pin.uppercase()] ?: pins[config.relay1Pin.lowercase()]
-    val r2Str = pins[config.relay2Pin.uppercase()] ?: pins[config.relay2Pin.lowercase()]
-    val ledStr = pins[config.ledPin.uppercase()] ?: pins[config.ledPin.lowercase()]
-
-    r1Str?.let { relay1State.value = (it == "1" || it.equals("true", true)) }
-    r2Str?.let { relay2State.value = (it == "1" || it.equals("true", true)) }
-    ledStr?.let { ledState.value = (it == "1" || it.equals("true", true)) }
-
-    if (temp != null || hum != null || volt != null) {
-      val telemetry = ParsedTelemetry(
-        temperature = temp,
-        humidity = hum,
-        voltage = volt,
-        relay1State = relay1State.value,
-        relay2State = relay2State.value,
-        ledState = ledState.value,
-        rawText = "Blynk: T=$temp°C, H=$hum%, V=${volt}V"
-      )
-      _latestTelemetry.value = telemetry
-
-      temp?.let { t ->
-        val list = _temperatureHistory.value.toMutableList()
-        list.add(MetricPoint(now, t))
-        if (list.size > 50) list.removeAt(0)
-        _temperatureHistory.value = list
-      }
-
-      hum?.let { h ->
-        val list = _humidityHistory.value.toMutableList()
-        list.add(MetricPoint(now, h))
-        if (list.size > 50) list.removeAt(0)
-        _humidityHistory.value = list
-      }
-
-      volt?.let { v ->
-        val list = _voltageHistory.value.toMutableList()
-        list.add(MetricPoint(now, v))
-        if (list.size > 50) list.removeAt(0)
-        _voltageHistory.value = list
-      }
-
-      val tList = _telemetryList.value.toMutableList()
-      tList.add(0, telemetry)
-      if (tList.size > 100) tList.removeLast()
-      _telemetryList.value = tList
-    }
-  }
-
-  private fun handleBlePacket(packet: BlePacket) {
-    // If onlyOnUserCommand is true:
-    // Only display and save when user issues a command (TX) or receives a response (RX within window)
-    if (onlyOnUserCommand.value) {
-      when (packet.direction) {
-        "TX" -> { /* User entered command: always accepted */ }
-        "RX" -> {
-          val timeSinceCmd = System.currentTimeMillis() - lastUserCommandTimestamp
-          if (timeSinceCmd !in 0..commandResponseWindowMs) {
-            // Unsolicited background packet: ignore
-            return
-          }
-        }
-        "SYS" -> { /* Connection state message: always accepted */ }
-        else -> return
-      }
-    }
-
-    itemCounter++
-    val timeStr = timeFormatter.format(Date(packet.timestamp))
-    val item = TerminalDisplayItem(
-      id = itemCounter,
-      timestamp = packet.timestamp,
-      formattedTime = timeStr,
-      direction = packet.direction,
-      text = packet.text,
-      hex = packet.hex
-    )
-
-    // Add to in-memory terminal buffer (keep up to 1000 items)
-    val current = _terminalItems.value.toMutableList()
-    if (current.size >= 1000) {
-      current.removeAt(0)
-    }
-    current.add(item)
-    _terminalItems.value = current
-
-    // Auto-save to SQLite Room database (only user command TX and its response RX)
-    if (autoSaveToDb.value && packet.direction != "SYS") {
-      viewModelScope.launch {
-        repository.insertLog(
-          direction = packet.direction,
-          message = packet.text,
-          hexData = packet.hex,
-          deviceName = connectedDeviceName.value ?: "ESP32",
-          deviceAddress = connectedDeviceAddress.value ?: "",
-          tag = if (packet.direction == "RX") "DATA" else "CMD"
-        )
-      }
-    }
-
-    // If RX, parse telemetry
-    if (packet.direction == "RX") {
-      parseAndRecordTelemetry(packet.text, packet.timestamp)
-    }
-  }
-
-  private fun parseAndRecordTelemetry(raw: String, timestamp: Long) {
-    val telemetry = TelemetryParser.parse(raw) ?: return
-    _latestTelemetry.value = telemetry
-
-    // Update telemetry state
-    telemetry.relay1State?.let { relay1State.value = it }
-    telemetry.relay2State?.let { relay2State.value = it }
-    telemetry.ledState?.let { ledState.value = it }
-
-    telemetry.temperature?.let { temp ->
-      val list = _temperatureHistory.value.toMutableList()
-      list.add(MetricPoint(timestamp, temp))
-      if (list.size > 50) list.removeAt(0)
-      _temperatureHistory.value = list
-    }
-
-    telemetry.humidity?.let { hum ->
-      val list = _humidityHistory.value.toMutableList()
-      list.add(MetricPoint(timestamp, hum))
-      if (list.size > 50) list.removeAt(0)
-      _humidityHistory.value = list
-    }
-
-    telemetry.voltage?.let { volt ->
-      val list = _voltageHistory.value.toMutableList()
-      list.add(MetricPoint(timestamp, volt))
-      if (list.size > 50) list.removeAt(0)
-      _voltageHistory.value = list
-    }
-
-    val tList = _telemetryList.value.toMutableList()
-    tList.add(0, telemetry)
-    if (tList.size > 100) tList.removeLast()
-    _telemetryList.value = tList
-  }
-
-  fun sendCurrentInput() {
-    val text = inputText.value
-    if (text.isEmpty()) return
-
-    val cmdToSend = if (isHexInput.value) {
-      text
-    } else {
-      text + newlineSetting.value
-    }
-
-    sendCommand(cmdToSend, isHexInput.value)
-
-    // Save to history
-    val trimmed = text.trim()
-    val hist = commandHistory.value.toMutableList()
-    if (!hist.contains(trimmed)) {
-      hist.add(0, trimmed)
-      if (hist.size > 20) hist.removeLast()
-      commandHistory.value = hist
-    }
-
-    inputText.value = ""
-  }
-
-  fun sendCommand(command: String, isHex: Boolean = false) {
-    lastUserCommandTimestamp = System.currentTimeMillis()
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> {
-        bleManager.send(command, isHex)
-      }
-      ConnectionMode.BLYNK_CLOUD -> {
-        executeBlynkCommand(command)
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand(command.trim())
-        }
-      }
-    }
-  }
-
-  private fun executeBlynkCommand(command: String) {
-    val trimmed = command.trim()
-    val cfg = blynkConfig.value
+    // 3. Hỏi Blynk mỗi 4 s: Node S có online không, trạng thái V1..V4 (khi không dùng BLE)
     viewModelScope.launch {
-      val writeRegex = Regex("""^([vV]\d+)\s*[:=]\s*([^\r\n]+)$""")
-      val readRegex = Regex("""^(?:get|read)\s+([vV]\d+)|([vV]\d+)\?$""", RegexOption.IGNORE_CASE)
-      val matchWrite = writeRegex.find(trimmed)
-      val matchRead = readRegex.find(trimmed)
-
-      when {
-        matchWrite != null -> {
-          val pin = matchWrite.groupValues[1].uppercase()
-          val value = matchWrite.groupValues[2].trim()
-          blynkManager.updatePin(pin, value)
-        }
-        matchRead != null -> {
-          val pin = (matchRead.groupValues[1].ifEmpty { matchRead.groupValues[2] }).uppercase()
-          blynkManager.getPin(pin)
-        }
-        trimmed.startsWith("RELAY:1:", ignoreCase = true) -> {
-          val isOn = trimmed.endsWith("ON", ignoreCase = true)
-          blynkManager.updatePin(cfg.relay1Pin, if (isOn) 1 else 0)
-        }
-        trimmed.startsWith("RELAY:2:", ignoreCase = true) -> {
-          val isOn = trimmed.endsWith("ON", ignoreCase = true)
-          blynkManager.updatePin(cfg.relay2Pin, if (isOn) 1 else 0)
-        }
-        trimmed.startsWith("LED:", ignoreCase = true) -> {
-          val isOn = trimmed.endsWith("ON", ignoreCase = true)
-          blynkManager.updatePin(cfg.ledPin, if (isOn) 1 else 0)
-        }
-        trimmed.startsWith("BUZZER:", ignoreCase = true) -> {
-          blynkManager.updatePin(cfg.buzzerPin, 1)
-          delay(300)
-          blynkManager.updatePin(cfg.buzzerPin, 0)
-        }
-        trimmed.startsWith("PWM:", ignoreCase = true) -> {
-          val pwmVal = trimmed.substringAfter("PWM:").trim().toIntOrNull() ?: 128
-          blynkManager.updatePin(cfg.pwmPin, pwmVal)
-        }
-        trimmed.startsWith("SERVO:", ignoreCase = true) -> {
-          val sVal = trimmed.substringAfter("SERVO:").trim().toIntOrNull() ?: 90
-          blynkManager.updatePin(cfg.servoPin, sVal)
-        }
-        trimmed.equals("STATUS", ignoreCase = true) || trimmed.equals("PING", ignoreCase = true) -> {
-          blynkManager.checkHardwareConnected()
-          blynkManager.syncTelemetryPins()
-        }
-        else -> {
-          blynkManager.onPacketReceived?.invoke("TX", "Blynk: $trimmed", false)
-          blynkManager.updatePin("V0", trimmed)
-        }
+      while (isActive) {
+        pollBlynk()
+        delay(4000)
       }
     }
-  }
-
-  fun sendMacro(button: CustomButton) {
-    sendCommand(button.command, button.isHex)
-  }
-
-  fun setDeviceSwitchState(deviceSwitch: DeviceSwitch, isChecked: Boolean) {
-    if (deviceSwitch.isOn == isChecked) return
-    val commandToSend = if (isChecked) deviceSwitch.onCommand else deviceSwitch.offCommand
-    sendCommand(commandToSend, false)
+    // 4. Có Internet trở lại thì đồng bộ nhật ký ngay
     viewModelScope.launch {
-      try {
-        repository.updateSwitch(deviceSwitch.copy(isOn = isChecked))
-      } catch (_: Exception) {}
+      isOnline.collect { online -> if (online) refreshCloudLogs(silent = true) }
     }
-  }
-
-  fun toggleDeviceSwitch(deviceSwitch: DeviceSwitch) {
-    setDeviceSwitchState(deviceSwitch, !deviceSwitch.isOn)
-  }
-
-  fun addDeviceSwitch(
-    name: String,
-    onCommand: String,
-    offCommand: String,
-    iconName: String = "toggle",
-    colorHex: String = "#00E676"
-  ) {
+    // 5. Đồng bộ nhật ký định kỳ mỗi 30 s
     viewModelScope.launch {
-      val onCmd = if (onCommand.endsWith("\n")) onCommand else "$onCommand\n"
-      val offCmd = if (offCommand.endsWith("\n")) offCommand else "$offCommand\n"
-      repository.insertSwitch(
-        DeviceSwitch(
-          name = name,
-          onCommand = onCmd,
-          offCommand = offCmd,
-          isOn = false,
-          iconName = iconName,
-          colorHex = colorHex
-        )
-      )
-    }
-  }
-
-  fun deleteDeviceSwitch(deviceSwitch: DeviceSwitch) {
-    viewModelScope.launch {
-      repository.deleteSwitch(deviceSwitch)
-    }
-  }
-
-  fun toggleRelay1() {
-    val next = !relay1State.value
-    relay1State.value = next
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("RELAY:1:${if (next) "ON" else "OFF"}\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.relay1Pin, if (next) 1 else 0)
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("RELAY:1:${if (next) "ON" else "OFF"}")
-        }
+      while (isActive) {
+        delay(30_000)
+        if (isOnline.value) refreshCloudLogs(silent = true)
       }
     }
   }
 
-  fun toggleRelay2() {
-    val next = !relay2State.value
-    relay2State.value = next
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("RELAY:2:${if (next) "ON" else "OFF"}\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.relay2Pin, if (next) 1 else 0)
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("RELAY:2:${if (next) "ON" else "OFF"}")
-        }
-      }
-    }
-  }
+  // ================================================================ BLE: kết nối
+  fun startScan() = bleManager.startScan()
+  fun stopScan() = bleManager.stopScan()
 
-  fun toggleLed() {
-    val next = !ledState.value
-    ledState.value = next
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("LED:${if (next) "ON" else "OFF"}\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.ledPin, if (next) 1 else 0)
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("LED:${if (next) "ON" else "OFF"}")
-        }
-      }
-    }
-  }
-
-  fun triggerBuzzer() {
-    buzzerState.value = true
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("BUZZER:BEEP\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.buzzerPin, 1)
-          delay(300)
-          blynkManager.updatePin(blynkConfig.value.buzzerPin, 0)
-          buzzerState.value = false
-        }
-        return
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("BUZZER:BEEP")
-        }
-      }
-    }
-    viewModelScope.launch {
-      delay(300)
-      buzzerState.value = false
-    }
-  }
-
-  fun updatePwm(value: Float) {
-    pwmValue.value = value
-  }
-
-  fun commitPwm() {
-    val intVal = pwmValue.value.toInt().coerceIn(0, 255)
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("PWM:$intVal\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.pwmPin, intVal)
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("PWM:$intVal")
-        }
-      }
-    }
-  }
-
-  fun updateServo(value: Float) {
-    servoValue.value = value
-  }
-
-  fun commitServo() {
-    val intVal = servoValue.value.toInt().coerceIn(0, 180)
-    when (connectionMode.value) {
-      ConnectionMode.BLUETOOTH -> sendCommand("SERVO:$intVal\n")
-      ConnectionMode.BLYNK_CLOUD -> {
-        viewModelScope.launch {
-          blynkManager.updatePin(blynkConfig.value.servoPin, intVal)
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        viewModelScope.launch {
-          blynkManager.sendLocalHttpCommand("SERVO:$intVal")
-        }
-      }
-    }
-  }
-
-  fun setConnectionMode(mode: ConnectionMode) {
-    connectionMode.value = mode
-    when (mode) {
-      ConnectionMode.BLYNK_CLOUD -> {
-        checkBlynkConnection()
-        if (blynkConfig.value.autoSyncIntervalSeconds > 0) {
-          blynkManager.startAutoPolling()
-        }
-      }
-      ConnectionMode.LOCAL_WIFI -> {
-        blynkManager.stopAutoPolling()
-      }
-      ConnectionMode.BLUETOOTH -> {
-        // BLE mode
-      }
-    }
-  }
-
-  fun updateBlynkConfig(config: BlynkConfig) {
-    blynkManager.updateBlynkConfig(config)
-  }
-
-  fun updateLocalWifiConfig(config: LocalWifiConfig) {
-    blynkManager.updateLocalWifiConfig(config)
-  }
-
-  fun checkBlynkConnection() {
-    viewModelScope.launch {
-      blynkManager.checkHardwareConnected()
-    }
-  }
-
-  fun syncBlynkTelemetry() {
-    viewModelScope.launch {
-      blynkManager.syncTelemetryPins()
-    }
-  }
-
-  fun toggleBlynkPolling() {
-    if (isBlynkPolling.value) {
-      blynkManager.stopAutoPolling()
-    } else {
-      blynkManager.startAutoPolling()
-    }
-  }
-
-  fun writeBlynkPin(pin: String, value: Any) {
-    viewModelScope.launch {
-      blynkManager.updatePin(pin, value)
-    }
-  }
-
-  fun readBlynkPin(pin: String) {
-    viewModelScope.launch {
-      blynkManager.getPin(pin)
-    }
-  }
-
-  fun testLocalPing() {
-    viewModelScope.launch {
-      blynkManager.checkLocalPing()
-    }
-  }
-
-  fun sendRobotCommand(action: String) {
-    sendCommand("CMD:$action\n")
-  }
-
-  fun togglePeriodicRepeat() {
-    if (isRepeating.value) {
-      stopPeriodicRepeat()
-    } else {
-      startPeriodicRepeat()
-    }
-  }
-
-  private fun startPeriodicRepeat() {
-    isRepeating.value = true
-    repeatJob?.cancel()
-    repeatJob = viewModelScope.launch {
-      while (isActive && isRepeating.value) {
-        val cmd = repeatCommand.value.ifEmpty { "STATUS" } + newlineSetting.value
-        sendCommand(cmd, false)
-        delay(repeatIntervalMs.value.coerceAtLeast(200L))
-      }
-    }
-  }
-
-  private fun stopPeriodicRepeat() {
-    isRepeating.value = false
-    repeatJob?.cancel()
-    repeatJob = null
-  }
-
-  fun startScan() {
-    bleManager.startScan()
-  }
-
-  fun stopScan() {
-    bleManager.stopScan()
-  }
-
+  /** Kết nối một thiết bị: chọn đúng UUID theo loại node rồi kết nối, lưu lại để tự kết nối lần sau. */
   fun connect(device: DiscoveredDevice) {
-    repository.startNewSession(device.name.ifBlank { "ESP32" })
+    userDisconnected = false
+    applyUuidsFor(device.name)
+    settingsStore.update { it.copy(lastDeviceName = device.name, lastDeviceAddress = device.address) }
     bleManager.connect(device)
   }
 
+  /** Người dùng chủ động ngắt kết nối: không tự kết nối lại. */
   fun disconnect() {
-    stopPeriodicRepeat()
+    userDisconnected = true
+    reconnectJob?.cancel()
+    _reconnecting.value = false
     bleManager.disconnect()
   }
 
-  fun toggleSimulatorMode(enabled: Boolean) {
-    bleManager.setSimulatorMode(enabled)
+  /** Đặt UUID Service/Characteristic tương ứng Node A hoặc Node S. */
+  private fun applyUuidsFor(name: String) {
+    when {
+      name.contains("NODE_S", true) -> bleManager.setCustomUuids(SERVICE_S, CHAR_S, CHAR_S)
+      name.contains("NODE_A", true) -> bleManager.setCustomUuids(SERVICE_A, CHAR_A, CHAR_A)
+    }
   }
 
-  fun clearTerminal() {
-    _terminalItems.value = emptyList()
-  }
-
-  fun clearDatabase() {
+  /** Vừa kết nối xong: hỏi trạng thái 4 đèn (và số log chờ nếu là Node S). */
+  private fun onConnected() {
+    reconnectJob?.cancel()
+    _reconnecting.value = false
     viewModelScope.launch {
-      repository.clearLogs()
+      delay(600)                                   // Chờ bật Notify xong
+      bleManager.send("STATUS\n")
+    }
+    _messages.tryEmit("Đã kết nối ${connectedName.value ?: "thiết bị"}")
+  }
+
+  /** Bị rớt kết nối ngoài ý muốn: thử kết nối lại tối đa 6 lần, mỗi lần cách 10 s. */
+  private fun onDisconnected() {
+    _pending.value = emptySet()
+    val s = settings.value
+    if (userDisconnected || !s.autoReconnect || s.lastDeviceAddress.isBlank()) return
+    _messages.tryEmit("Mất kết nối Bluetooth, đang thử kết nối lại...")
+    reconnectJob?.cancel()
+    reconnectJob = viewModelScope.launch {
+      _reconnecting.value = true
+      repeat(6) {
+        delay(3000)
+        if (connectionStatus.value == ConnectionStatus.CONNECTED) return@launch
+        if (connectionStatus.value == ConnectionStatus.DISCONNECTED) {
+          applyUuidsFor(s.lastDeviceName)
+          bleManager.connectByAddress(s.lastDeviceName, s.lastDeviceAddress)
+        }
+        delay(7000)
+      }
+      _reconnecting.value = false
+      if (connectionStatus.value != ConnectionStatus.CONNECTED) {
+        _messages.tryEmit("Không kết nối lại được, hãy bấm Kết nối để thử lại")
+      }
     }
   }
 
-  fun deleteSession(sessionId: String) {
+  // ================================================================ BLE: dữ liệu nhận
+  /** Xử lý một dòng Notify: STATE / OK / ERR / ALERT:MOTION / SYNC */
+  private fun handleLine(line: String) {
+    when {
+      line.startsWith("STATE:") -> {
+        val bits = line.removePrefix("STATE:")
+        _ledStates.value = _ledStates.value.mapIndexed { i, old ->
+          when (bits.getOrNull(i)) { '1' -> true; '0' -> false; else -> old }
+        }
+        _pending.value = emptySet()
+      }
+      line.startsWith("OK:") -> applyCommandResult(line.removePrefix("OK:"))
+      line.startsWith("ERR:") -> {
+        val cmd = line.removePrefix("ERR:")
+        _pending.value = emptySet()
+        _messages.tryEmit("Lệnh $cmd chưa thực hiện được")
+        logLocal("ERROR", "Lệnh $cmd không tới được Node A")
+      }
+      line.startsWith("ALERT:MOTION:") -> {
+        val id = line.removePrefix("ALERT:MOTION:").toLongOrNull() ?: 0L
+        logLocal("MOTION", "Phát hiện chuyển động #$id", refId = id)
+        if (settings.value.motionNotification) notifier.show(id, timeFmt.format(Date()))
+        _messages.tryEmit("Phát hiện chuyển động #$id")
+      }
+      line.startsWith("SYNC:") -> _nodeSPending.value = line.removePrefix("SYNC:").toIntOrNull()
+    }
+  }
+
+  /** Node A xác nhận "OK:LEDn_ON" / "OK:ALL_OFF": cập nhật đèn tương ứng. */
+  private fun applyCommandResult(cmd: String) {
+    val states = _ledStates.value.toMutableList()
+    when {
+      cmd == "ALL_ON" || cmd == "ALL_OFF" -> states.indices.forEach { states[it] = cmd == "ALL_ON" }
+      cmd.startsWith("LED") && cmd.length >= 7 -> {
+        val n = cmd[3].digitToIntOrNull() ?: return
+        if (n in 1..4) states[n - 1] = cmd.endsWith("_ON")
+      }
+    }
+    _ledStates.value = states
+    _pending.value = emptySet()
+  }
+
+  // ================================================================ điều khiển đèn
+  fun toggleLed(number: Int) {
+    val current = _ledStates.value.getOrNull(number - 1) ?: false
+    setLed(number, !current)
+  }
+
+  /** Bật/tắt một đèn qua kênh đang có (BLE hoặc Blynk). */
+  fun setLed(number: Int, on: Boolean) {
+    sendLedCommand("LED${number}_${if (on) "ON" else "OFF"}", listOf(number), on)
+  }
+
+  /** Bật/tắt cả 4 đèn. */
+  fun setAll(on: Boolean) {
+    sendLedCommand(if (on) "ALL_ON" else "ALL_OFF", listOf(1, 2, 3, 4), on)
+  }
+
+  private fun sendLedCommand(cmd: String, numbers: List<Int>, on: Boolean) {
+    when (channel.value) {
+      ControlChannel.BLE -> {
+        markPending(numbers)
+        bleManager.send("$cmd\n")
+        logLocal("COMMAND", "Gửi $cmd qua Bluetooth", source = connectedName.value ?: "")
+      }
+      ControlChannel.BLYNK -> {
+        markPending(numbers)
+        val s = settings.value
+        viewModelScope.launch {
+          var ok = true
+          for (n in numbers) ok = blynk.writeLed(s.blynkHost, s.blynkToken, n, on).isSuccess && ok
+          if (ok) {
+            _ledStates.value = _ledStates.value.mapIndexed { i, old -> if ((i + 1) in numbers) on else old }
+            logLocal("COMMAND", "Gửi $cmd qua Blynk", source = "Blynk")
+          } else {
+            _messages.tryEmit("Gửi lệnh qua Blynk thất bại")
+          }
+          _pending.value = _pending.value - numbers.toSet()
+        }
+      }
+      ControlChannel.NONE -> _messages.tryEmit("Chưa có kết nối: hãy kết nối Bluetooth hoặc kiểm tra Internet")
+    }
+  }
+
+  /** Đánh dấu đèn đang chờ phản hồi; quá 6 s không có phản hồi thì bỏ đánh dấu và báo lỗi. */
+  private fun markPending(numbers: List<Int>) {
+    _pending.value = _pending.value + numbers
     viewModelScope.launch {
-      repository.deleteSession(sessionId)
+      delay(6000)
+      if (_pending.value.any { it in numbers }) {
+        _pending.value = _pending.value - numbers.toSet()
+        _messages.tryEmit("Thiết bị chưa phản hồi, vui lòng thử lại")
+      }
     }
   }
 
-  fun addCustomButton(label: String, command: String, colorHex: String, isHex: Boolean = false) {
+  /** Yêu cầu thiết bị gửi lại trạng thái (nút làm mới). */
+  fun requestStatus() {
+    if (connectionStatus.value == ConnectionStatus.CONNECTED) bleManager.send("STATUS\n")
+    else viewModelScope.launch { pollBlynk(force = true) }
+  }
+
+  // ================================================================ Blynk
+  /** Kiểm tra Blynk; nếu không dùng BLE thì đọc trạng thái đèn từ V1..V4. */
+  private suspend fun pollBlynk(force: Boolean = false) {
+    val s = settings.value
+    if (s.blynkToken.isBlank() || !isOnline.value) {
+      _blynkStatus.value = BlynkStatus(error = if (s.blynkToken.isBlank()) "Chưa nhập token" else "Không có Internet")
+      return
+    }
+    val status = blynk.checkStatus(s.blynkHost, s.blynkToken)
+    _blynkStatus.value = status
+    val useBlynkStates = connectionStatus.value != ConnectionStatus.CONNECTED && _pending.value.isEmpty()
+    if (status.reachable && (useBlynkStates || force)) {
+      val values = blynk.readLeds(s.blynkHost, s.blynkToken)
+      _ledStates.value = _ledStates.value.mapIndexed { i, old -> values.getOrNull(i) ?: old }
+    }
+  }
+
+  // ================================================================ nhật ký đám mây
+  /** Tải nhật ký mới nhất từ Supabase, lưu vào máy. Lỗi thì giữ nguyên dữ liệu đã lưu. */
+  fun refreshCloudLogs(silent: Boolean = false) {
+    if (_sync.value.isSyncing) return
     viewModelScope.launch {
-      repository.insertButton(
-        CustomButton(
-          label = label,
-          command = command,
-          colorHex = colorHex,
-          isHex = isHex,
-          orderIndex = (customButtons.value.maxOfOrNull { it.orderIndex } ?: 0) + 1
-        )
-      )
+      _sync.value = _sync.value.copy(isSyncing = true)
+      val s = settings.value
+      supabase.fetchLogs(s.supabaseUrl, s.supabaseKey)
+        .onSuccess { logs ->
+          cloudDao.upsertAll(logs)
+          cloudDao.trim(500)
+          _sync.value = SyncUi(lastSuccess = System.currentTimeMillis())
+          if (!silent) _messages.tryEmit("Đã đồng bộ ${logs.size} bản ghi")
+        }
+        .onFailure { e ->
+          _sync.value = _sync.value.copy(isSyncing = false, error = e.localizedMessage ?: "Lỗi đồng bộ")
+          if (!silent) _messages.tryEmit("Không đồng bộ được: ${e.localizedMessage}")
+        }
     }
   }
 
-  fun deleteCustomButton(button: CustomButton) {
+  // ================================================================ tiện ích
+  private fun logLocal(type: String, message: String, refId: Long = 0L, source: String = "") {
     viewModelScope.launch {
-      repository.deleteButton(button)
+      localDao.insert(LocalEvent(type = type, message = message, refId = refId, source = source))
     }
   }
 
-  fun exportTerminalLogsAsText(): String {
-    val sb = StringBuilder()
-    sb.appendLine("=== ESP32 BLE Terminal Logs Export ===")
-    sb.appendLine("Session: $currentSessionId")
-    sb.appendLine("Date: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}")
-    sb.appendLine("Device: ${connectedDeviceName.value ?: "Unknown"} [${connectedDeviceAddress.value ?: "N/A"}]")
-    sb.appendLine("----------------------------------------")
-    for (item in _terminalItems.value) {
-      sb.appendLine("[${item.formattedTime}] [${item.direction}] ${item.text.trimEnd()}")
-    }
-    return sb.toString()
+  fun clearMotionHistory() = viewModelScope.launch { localDao.clearMotions() }
+  fun clearLocalData() = viewModelScope.launch {
+    localDao.clearAll()
+    cloudDao.clearAll()
+    _messages.tryEmit("Đã xóa dữ liệu lưu trên điện thoại")
   }
 
-  fun exportDatabaseLogsCsv(logs: List<LogEntry>): String {
-    val sb = StringBuilder()
-    sb.appendLine("id,sessionId,timestamp,dateTime,direction,message,hexData,deviceName,deviceAddress,tag")
-    val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
-    for (log in logs) {
-      val timeStr = df.format(Date(log.timestamp))
-      val safeMsg = log.message.replace("\"", "\"\"").replace("\n", "\\n").replace("\r", "\\r")
-      sb.appendLine("${log.id},\"${log.sessionId}\",${log.timestamp},\"$timeStr\",\"${log.direction}\",\"$safeMsg\",\"${log.hexData}\",\"${log.deviceName}\",\"${log.deviceAddress}\",\"${log.tag}\"")
-    }
-    return sb.toString()
+  fun updateSettings(transform: (AppSettings) -> AppSettings) {
+    settingsStore.update(transform)
+    viewModelScope.launch { pollBlynk() }
   }
 
-  fun setCustomUuids(service: String, rx: String, tx: String) {
-    bleManager.setCustomUuids(service, rx, tx)
-  }
-
-  fun selectCharacteristicAsWrite(charUuid: String) {
-    bleManager.setWriteCharacteristic(charUuid)
-  }
-
-  fun selectCharacteristicAsRead(charUuid: String) {
-    bleManager.setReadCharacteristic(charUuid)
+  /** Số lần chuyển động trong hôm nay. */
+  fun countToday(alerts: List<MotionAlert>): Int {
+    val start = Calendar.getInstance().apply {
+      set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    return alerts.count { it.time >= start }
   }
 
   override fun onCleared() {
     super.onCleared()
-    stopPeriodicRepeat()
+    reconnectJob?.cancel()
+    network.release()
     bleManager.disconnect()
+  }
+
+  companion object {
+    val LED_GPIOS = listOf(13, 12, 11, 3)                       // Chân GPIO của 4 LED trên Node A
+    const val SERVICE_A = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+    const val CHAR_A = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+    const val SERVICE_S = "12345678-1234-5678-1234-56789abcdef0"
+    const val CHAR_S = "12345678-1234-5678-1234-56789abcdef1"
+
+    fun isProjectNode(name: String) = name.contains("NODE_A", true) || name.contains("NODE_S", true)
+
+    /** Lấy số sau dấu # trong câu mô tả, ví dụ "... chuyển động #12" -> 12 */
+    fun parseRefId(message: String): Long =
+      Regex("#(\\d+)").find(message)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
   }
 }
