@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.net.URI
 
 plugins {
   alias(libs.plugins.android.application)
@@ -63,6 +64,8 @@ android {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
   }
+  // ML Kit và TFLite có thể cùng mang thư viện native giống tên -> chỉ lấy 1 bản
+  packaging { jniLibs { pickFirsts += "**/libtensorflowlite_jni.so" } }
   buildFeatures {
     compose = true
     buildConfig = true
@@ -91,10 +94,13 @@ dependencies {
   implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  // implementation(libs.androidx.camera.camera2)
-  // implementation(libs.androidx.camera.core)
-  // implementation(libs.androidx.camera.lifecycle)
-  // implementation(libs.androidx.camera.view)
+  // ---- Quét khuôn mặt trong app: CameraX (camera trước) + ML Kit (tìm mặt, chớp mắt) + TFLite (FaceNet)
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.core)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+  implementation(libs.mlkit.face.detection)
+  implementation(libs.tensorflow.lite)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -148,3 +154,42 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
 }
+
+// ============================================================================
+// Tự tải model nhận diện khuôn mặt FaceNet (facenet.tflite, ~23 MB) vào assets trước khi build.
+// Nguồn: dự án mã nguồn mở shubham0204/OnDevice-Face-Recognition-Android (giấy phép Apache-2.0).
+// Đã có file thì bỏ qua. Tải lỗi (không có mạng) thì chỉ cảnh báo, app vẫn build được nhưng
+// chức năng quét mặt sẽ báo thiếu model – khi đó chép tay file .tflite vào app/src/main/assets/.
+// ============================================================================
+abstract class DownloadFaceModelTask : DefaultTask() {
+  @get:Input abstract val url: Property<String>
+  @get:OutputFile abstract val target: RegularFileProperty
+
+  @TaskAction
+  fun download() {
+    val file = target.get().asFile
+    if (file.exists() && file.length() > 1_000_000) return
+    file.parentFile.mkdirs()
+    try {
+      URI(url.get()).toURL().openStream().use { input ->
+        file.outputStream().use { output -> input.copyTo(output) }
+      }
+      if (file.length() < 1_000_000) {           // Tải về trang lỗi / file con trỏ LFS -> bỏ
+        file.delete()
+        logger.warn("[FaceModel] File tải về không hợp lệ, hãy chép tay facenet.tflite vào app/src/main/assets/")
+      } else {
+        logger.lifecycle("[FaceModel] Đã tải ${file.name} (${file.length() / 1024} KB)")
+      }
+    } catch (e: Exception) {
+      file.delete()
+      logger.warn("[FaceModel] Không tải được model (${e.message}). Chép tay facenet.tflite vào app/src/main/assets/")
+    }
+  }
+}
+
+val downloadFaceModel = tasks.register<DownloadFaceModelTask>("downloadFaceModel") {
+  url.set("https://github.com/shubham0204/OnDevice-Face-Recognition-Android/raw/main/app/src/main/assets/facenet.tflite")
+  target.set(layout.projectDirectory.file("src/main/assets/facenet.tflite"))
+  outputs.upToDateWhen { target.get().asFile.let { it.exists() && it.length() > 1_000_000 } }
+}
+tasks.named("preBuild") { dependsOn(downloadFaceModel) }

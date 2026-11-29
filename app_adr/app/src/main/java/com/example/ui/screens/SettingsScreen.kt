@@ -22,6 +22,10 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Slider
 import kotlin.math.roundToInt
 import com.example.proximity.ProximityDetector
+import com.example.face.FaceEmbedder
+import com.example.face.FaceMode
+import com.example.face.FaceProfileStore
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -58,6 +62,11 @@ import com.example.viewmodel.MainViewModel
 fun SettingsScreen(vm: MainViewModel) {
   val s by vm.settings.collectAsStateWithLifecycle()
   var confirmClear by remember { mutableStateOf(false) }
+  val ctx = androidx.compose.ui.platform.LocalContext.current
+  val faceStore = remember { FaceProfileStore(ctx) }
+  var faceCount by remember { mutableStateOf(faceStore.sampleCount()) }
+  val faceModel = remember { FaceEmbedder.findModel(ctx) }
+  var enrollFace by remember { mutableStateOf(false) }
 
   // Bản nháp các ô nhập: chỉ lưu khi bấm "Lưu cấu hình"
   var blynkHost by remember(s.blynkHost) { mutableStateOf(s.blynkHost) }
@@ -110,6 +119,33 @@ fun SettingsScreen(vm: MainViewModel) {
       TargetChips(s.bioTarget) { t -> vm.updateSettings { it.copy(bioTarget = t) } }
     }
 
+    // ---- Khuôn mặt
+    SectionCard(title = "Khuôn mặt (quét bằng camera)", icon = Icons.Filled.Face) {
+      InfoRow("Trạng thái", if (faceCount > 0) "Đã đăng ký ($faceCount mẫu)" else "Chưa đăng ký")
+      InfoRow("Model nhận diện", faceModel ?: "Thiếu file .tflite")
+      Spacer(Modifier.height(6.dp))
+      var faceTh by remember(s.faceThreshold) { mutableStateOf(s.faceThreshold) }
+      Text("Ngưỡng độ giống: ${String.format(java.util.Locale.US, "%.2f", faceTh)}", style = MaterialTheme.typography.bodyLarge)
+      Slider(
+        value = faceTh,
+        onValueChange = { faceTh = it },
+        onValueChangeFinished = { vm.updateSettings { it.copy(faceThreshold = faceTh) } },
+        valueRange = 0.4f..0.85f
+      )
+      Text("Cao hơn = khó bị nhận nhầm người khác nhưng dễ phải quét lại. Gợi ý 0.55–0.70; " +
+        "xem \"Độ giống\" khi quét để chỉnh.",
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Spacer(Modifier.height(10.dp))
+      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = { enrollFace = true }, modifier = Modifier.weight(1f)) {
+          Text(if (faceCount > 0) "Đăng ký lại" else "Đăng ký")
+        }
+        OutlinedButton(onClick = {
+          faceStore.clear(); faceCount = 0; vm.showMessage("Đã xoá khuôn mặt đã đăng ký")
+        }, enabled = faceCount > 0, modifier = Modifier.weight(1f)) { Text("Xoá khuôn mặt") }
+      }
+    }
+
     // ---- Cloud
     SectionCard(title = "Kết nối Cloud", icon = Icons.Filled.Cloud) {
       OutlinedTextField(blynkHost, { blynkHost = it.trim() }, label = { Text("Máy chủ Blynk") },
@@ -155,6 +191,21 @@ fun SettingsScreen(vm: MainViewModel) {
       InfoRow("Phiên bản", "3.0")
     }
     Spacer(Modifier.height(8.dp))
+  }
+
+  // Màn hình đăng ký khuôn mặt
+  if (enrollFace) {
+    FaceScanDialog(
+      mode = FaceMode.ENROLL,
+      threshold = s.faceThreshold,
+      title = "Đăng ký khuôn mặt",
+      onDismiss = { enrollFace = false },
+      onResult = { ok, msg ->
+        enrollFace = false
+        faceCount = faceStore.sampleCount()
+        vm.showMessage(if (ok) "Đã đăng ký khuôn mặt" else msg)
+      }
+    )
   }
 
   if (confirmClear) {

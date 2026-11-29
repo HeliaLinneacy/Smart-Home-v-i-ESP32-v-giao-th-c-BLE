@@ -97,6 +97,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+  /** Toàn bộ thiết bị BLE quét được (dùng khi bật "Hiện tất cả" – phòng khi ESP chưa có tên). */
+  val allDevices: StateFlow<List<DiscoveredDevice>> = bleManager.discoveredDevices
+    .map { list -> list.sortedWith(compareByDescending<DiscoveredDevice> { isProjectNode(it.name) }.thenByDescending { it.rssi }) }
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
   private val _ledStates = MutableStateFlow<List<Boolean?>>(listOf(null, null, null, null))
   private val _pending = MutableStateFlow<Set<Int>>(emptySet())
   val leds: StateFlow<List<LedUi>> = combine(_ledStates, _pending) { states, pending ->
@@ -234,6 +239,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   /** Kết nối một thiết bị: chọn đúng UUID theo loại node rồi kết nối, lưu lại để tự kết nối lần sau. */
   fun connect(device: DiscoveredDevice) {
     userDisconnected = false
+    reconnectJob?.cancel()                 // Người dùng tự chọn thiết bị -> dừng vòng tự kết nối lại cũ
+    _reconnecting.value = false
     applyUuidsFor(device.name)
     settingsStore.update { it.copy(lastDeviceName = device.name, lastDeviceAddress = device.address) }
     bleManager.connect(device)
@@ -262,6 +269,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       delay(600)                                   // Chờ bật Notify xong
       bleManager.send("STATUS\n")
+      // Một số máy bật Notify chậm -> chưa nhận được trạng thái thì hỏi lại 1 lần
+      delay(1500)
+      if (connectionStatus.value == ConnectionStatus.CONNECTED && _ledStates.value.all { it == null }) {
+        bleManager.send("STATUS\n")
+      }
       // Kết nối được là nhờ phát hiện đến gần -> gửi lệnh bật đèn đang chờ
       if (pendingProximity) {
         delay(800)
@@ -366,8 +378,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         markPending(numbers)
         val s = settings.value
         viewModelScope.launch {
-          var ok = true
-          for (n in numbers) ok = blynk.writeLed(s.blynkHost, s.blynkToken, n, on).isSuccess && ok
+          // 1 đèn: ghi 1 chân; nhiều đèn: 1 request batch (thất bại thì ghi lần lượt)
+          var ok = if (numbers.size == 1) blynk.writeLed(s.blynkHost, s.blynkToken, numbers[0], on).isSuccess
+                   else blynk.writeLeds(s.blynkHost, s.blynkToken, numbers, on).isSuccess
+          if (!ok && numbers.size > 1) {
+            ok = true
+            for (n in numbers) ok = blynk.writeLed(s.blynkHost, s.blynkToken, n, on).isSuccess && ok
+          }
           if (ok) {
             _ledStates.value = _ledStates.value.mapIndexed { i, old -> if ((i + 1) in numbers) on else old }
             logLocal("COMMAND", "Gửi $cmd qua Blynk", source = "Blynk")
@@ -476,22 +493,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   /** Quét khuôn mặt / vân tay thành công. */
-  fun onBiometricSuccess(action: BioAction) {
+  /** Xác thực (khuôn mặt trong app hoặc vân tay) thành công -> thực hiện hành động. */
+  fun onBiometricSuccess(action: BioAction, method: String = "Vân tay") {
     when (action) {
       BioAction.LIGHT -> {
         val target = settings.value.bioTarget
-        logLocal("COMMAND", "Xác thực sinh trắc học -> bật ${targetLabel(target)}", source = "Biometric")
+        logLocal("COMMAND", "Xác thực $method -> bật ${targetLabel(target)}", source = method)
+        _messages.tryEmit("Xác thực $method thành công – bật ${targetLabel(target)}")
         turnOnTarget(target)
       }
       BioAction.DOOR -> {
         // TODO (phát triển sau): gửi lệnh mở cửa có ký HMAC + mã chống phát lại, ví dụ "DOOR_OPEN:<nonce>|<hmac>"
-        logLocal("COMMAND", "Xác thực sinh trắc học -> yêu cầu mở cửa", source = "Biometric")
+        logLocal("COMMAND", "Xác thực $method -> yêu cầu mở cửa", source = method)
         _messages.tryEmit("Xác thực thành công. Chức năng mở cửa đang được phát triển")
       }
     }
   }
 
   fun onBiometricError(message: String) { _messages.tryEmit(message) }
+
+  /** Hiện một thông báo ngắn (Snackbar). */
+  fun showMessage(message: String) { _messages.tryEmit(message) }
 
   // ================================================================ Blynk
   /** Kiểm tra Blynk; nếu không dùng BLE thì đọc trạng thái đèn từ V1..V4. */

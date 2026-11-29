@@ -20,6 +20,10 @@
     <!-- Vibration for tactile feedback -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Camera trước: quét khuôn mặt ngay trong app (máy Xiaomi không cho app dùng Face Unlock của hệ thống) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+
     <!-- Android 13+: hiển thị thông báo khi có chuyển động -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 

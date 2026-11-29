@@ -19,7 +19,8 @@ data class AppSettings(
   val proximityEnabled: Boolean = false,  // Đến gần thì tự bật đèn
   val proximityThreshold: Int = -65,      // Ngưỡng RSSI (dBm) coi là "ở gần"
   val proximityTarget: Int = 0,           // Đèn được bật khi đến gần: 0 = tất cả, 1..4 = từng đèn
-  val bioTarget: Int = 0                  // Đèn được bật sau khi quét mặt/vân tay: 0 = tất cả, 1..4
+  val bioTarget: Int = 0,                 // Đèn được bật sau khi quét mặt/vân tay: 0 = tất cả, 1..4
+  val faceThreshold: Float = 0.6f         // Ngưỡng độ giống khuôn mặt (cosine) để coi là đúng người
 ) {
   companion object {
     const val DEFAULT_SUPABASE_KEY =
@@ -47,7 +48,8 @@ class SettingsStore(context: Context) {
       proximityEnabled = prefs.getBoolean("proximity_enabled", d.proximityEnabled),
       proximityThreshold = prefs.getInt("proximity_threshold", d.proximityThreshold),
       proximityTarget = prefs.getInt("proximity_target", d.proximityTarget),
-      bioTarget = prefs.getInt("bio_target", d.bioTarget)
+      bioTarget = prefs.getInt("bio_target", d.bioTarget),
+      faceThreshold = prefs.getFloat("face_threshold", d.faceThreshold)
     )
   }
 
@@ -68,6 +70,7 @@ class SettingsStore(context: Context) {
       .putInt("proximity_threshold", s.proximityThreshold)
       .putInt("proximity_target", s.proximityTarget)
       .putInt("bio_target", s.bioTarget)
+      .putFloat("face_threshold", s.faceThreshold)
       .apply()
   }
 }

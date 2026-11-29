@@ -55,3 +55,47 @@ class ProximityDetectorTest {
     assertFalse(d.onRssi(-50, t))
   }
 }
+
+/** Kiểm thử logic quét khuôn mặt (không cần camera). */
+class FaceSessionTest {
+  private fun v(vararg x: Float) = com.example.face.FaceMath.l2Normalize(x)
+  private fun obs(eye: Float, emb: FloatArray) =
+    com.example.face.FaceObservation(faceCount = 1, bigEnough = true, frontal = true, leftEyeOpen = eye, rightEyeOpen = eye, embedding = emb)
+
+  @Test
+  fun xacThuc_phaiChopMat_vaKhopNhieuKhung() {
+    val me = v(1f, 0.1f, 0f)
+    val s = com.example.face.FaceSession(com.example.face.FaceMode.VERIFY, listOf(me), threshold = 0.6f)
+    var t = 1000L
+    // Khớp mặt nhưng chưa chớp mắt -> chưa được (chống dùng ảnh chụp)
+    repeat(5) { assertFalse(s.onObservation(obs(0.9f, me), t).done); t += 100 }
+    s.onObservation(obs(0.1f, me), t); t += 100            // Nhắm mắt
+    var ok = false
+    repeat(3) { if (s.onObservation(obs(0.9f, me), t).success) ok = true; t += 100 }   // Mở lại
+    assertTrue(ok)
+  }
+
+  @Test
+  fun nguoiKhac_khongXacThucDuoc() {
+    val me = v(1f, 0f, 0f)
+    val other = v(0f, 1f, 0f)
+    val s = com.example.face.FaceSession(com.example.face.FaceMode.VERIFY, listOf(me), threshold = 0.6f)
+    var t = 1000L
+    var ok = false
+    listOf(0.9f, 0.1f, 0.9f, 0.9f, 0.9f, 0.9f).forEach { eye ->
+      if (s.onObservation(obs(eye, other), t).success) ok = true; t += 100
+    }
+    assertFalse(ok)
+  }
+
+  @Test
+  fun dangKy_lay5Mau() {
+    val me = v(1f, 0.2f, 0.1f)
+    val s = com.example.face.FaceSession(com.example.face.FaceMode.ENROLL, samplesNeeded = 5)
+    var t = 1000L
+    var done = false
+    repeat(10) { if (s.onObservation(obs(0.9f, me), t).done) done = true; t += 400 }
+    assertTrue(done)
+    assertEquals(5, s.samples.size)
+  }
+}

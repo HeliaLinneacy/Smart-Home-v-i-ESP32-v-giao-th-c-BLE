@@ -51,3 +51,28 @@ Vào **Trang chủ → thẻ "Tiện ích thông minh"**. Chỉnh chi tiết ở
   - **Bật đèn** dùng mức `BIOMETRIC_WEAK`.
   - **Mở cửa** dùng mức `BIOMETRIC_STRONG`. Hiện mới làm xong phần xác thực; lệnh mở cửa để trống ở `MainViewModel.onBiometricSuccess(DOOR)`.
 - Lưu ý: nhiều máy Android (Samsung, Xiaomi, Oppo…) không cho app bên thứ ba dùng mở khoá khuôn mặt, khi đó hộp thoại sẽ dùng vân tay.
+
+## 6. Bản sửa v3.2 – quét BLE và tốc độ
+- **Không quét thấy ESP:** trên Android 12+ app phải xin cả quyền Vị trí chính xác. Manifest không khai báo `neverForLocation`, nên thiếu quyền này thì Android trả danh sách quét rỗng. Bảng kết nối giờ xin đủ quyền và báo khi Vị trí (GPS) đang tắt.
+- **Quét nhanh hơn:** bỏ dò Bluetooth Classic (ESP32-S3 không có Classic, mà dò Classic chiếm sóng khoảng 12 s). Danh sách thiết bị bớt cập nhật thừa nên không còn giật.
+- **Nút "Hiện tất cả":** dùng khi ESP chưa hiện tên.
+- **Bấm đèn qua Node S nhanh hơn:** Node S ghi lệnh xong là báo `OK` và `STATE` cho app ngay, không phải chờ gói quảng bá của Node A.
+- **Bật/Tắt tất cả qua Blynk:** app gửi 1 request (batch) thay vì 4. Node S gộp 4 lệnh LED thành 1 lệnh `ALL_ON`/`ALL_OFF`, nên chỉ kết nối Node A 1 lần.
+- **Nạp lại Node S:** có thay đổi firmware (Node A và Node B giữ nguyên).
+
+## 7. Quét khuôn mặt trong app (v3.3) – dùng được trên Xiaomi
+**Vì sao phải tự làm:** Xiaomi/Redmi (MIUI/HyperOS) không mở mở-khoá-khuôn-mặt của hệ thống cho app bên thứ ba. Trên Redmi Note 11S, `BiometricPrompt` chỉ dùng được vân tay. Vì vậy app tự nhận diện khuôn mặt bằng camera trước:
+
+| Bước | Công nghệ | Việc làm |
+|---|---|---|
+| 1 | CameraX | Lấy khung hình camera trước, khoảng 10–20 khung/giây |
+| 2 | ML Kit Face Detection | Tìm khuôn mặt, góc quay đầu, xác suất mở mắt |
+| 3 | FaceNet (TFLite) | Biến ảnh khuôn mặt thành vector 128 số (embedding) |
+| 4 | Cosine similarity | So với 5 mẫu đã đăng ký; đạt ngưỡng (mặc định 0.60) mới tính là đúng người |
+| 5 | Chống ảnh giả | Bắt **chớp mắt 1 lần** (mở → nhắm → mở) và khớp **3 khung liên tiếp** |
+
+- **Đăng ký:** vào Trang chủ → "Đăng ký khuôn mặt" (hoặc Cài đặt → Khuôn mặt). App lấy 5 mẫu, chỉ lưu vector số trong máy, **không lưu ảnh**.
+- **Sử dụng:** "Bật đèn" hoặc "Mở cửa" (mở cửa: phần khoá sẽ làm sau). Nút "Dùng vân tay" vẫn giữ làm dự phòng.
+- **Model `facenet.tflite`:** khi build, Gradle **tự tải** model (khoảng 23 MB) vào `app/src/main/assets/`. Model lấy từ dự án mã nguồn mở shubham0204/OnDevice-Face-Recognition-Android, giấy phép Apache-2.0. Lần build đầu máy phải có mạng. Nếu tải lỗi thì chép tay file vào thư mục đó.
+- **Ngưỡng độ giống:** chỉnh ở Cài đặt → Khuôn mặt. Khi quét, màn hình hiện "Độ giống x.xx" để bạn căn ngưỡng.
+- **Giới hạn:** đây là nhận diện 2D, chống ảnh chụp tĩnh bằng chớp mắt, nhưng không an toàn bằng Face ID 3D. Phù hợp demo đồ án; mở khoá cửa thật nên kết hợp thêm vân tay hoặc mã PIN.

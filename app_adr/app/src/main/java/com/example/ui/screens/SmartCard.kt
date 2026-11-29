@@ -12,6 +12,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DoorFront
 import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.face.FaceMode
+import com.example.face.FaceProfileStore
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -43,13 +50,17 @@ import com.example.viewmodel.MainViewModel
 /**
  * Thẻ "Tiện ích thông minh" trên Trang chủ:
  *  1. Đến gần tự bật đèn (dựa vào RSSI của Node S / Node A)
- *  2. Quét khuôn mặt / vân tay để bật đèn hoặc mở cửa (mở cửa: phát triển sau)
+ *  2. Quét khuôn mặt bằng camera trước (nhận diện trong app) để bật đèn hoặc mở cửa (mở cửa: phát triển sau)
+ *     + vân tay hệ thống làm phương án dự phòng
  */
 @Composable
 fun SmartCard(vm: MainViewModel) {
   val ctx = LocalContext.current
   val prox by vm.proximity.collectAsStateWithLifecycle()
   val s by vm.settings.collectAsStateWithLifecycle()
+  val faceStore = remember { FaceProfileStore(ctx) }
+  var faceEnrolled by remember { mutableStateOf(faceStore.isEnrolled()) }
+  var faceRequest by remember { mutableStateOf<Pair<FaceMode, BioAction>?>(null) }   // Đang mở màn quét mặt
 
   // Gọi hộp thoại sinh trắc học của hệ điều hành
   fun runBiometric(action: BioAction) {
@@ -104,23 +115,64 @@ fun SmartCard(vm: MainViewModel) {
 
     HorizontalDivider(Modifier.padding(vertical = 14.dp))
 
-    // ---- 2. Sinh trắc học
-    Text("Xác thực sinh trắc học", style = MaterialTheme.typography.bodyLarge)
-    Text("Dùng khuôn mặt / vân tay đã đăng ký trong điện thoại",
-      style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Spacer(Modifier.height(10.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      Button(onClick = { runBiometric(BioAction.LIGHT) }, modifier = Modifier.weight(1f)) {
-        Icon(Icons.Filled.Face, contentDescription = null)
-        Spacer(Modifier.width(6.dp))
-        Text("Bật đèn")
-      }
-      // Mở cửa: giao diện và luồng xác thực đã có sẵn, phần điều khiển khoá cửa sẽ làm sau
-      OutlinedButton(onClick = { runBiometric(BioAction.DOOR) }, modifier = Modifier.weight(1f)) {
-        Icon(Icons.Filled.DoorFront, contentDescription = null)
-        Spacer(Modifier.width(6.dp))
-        Text("Mở cửa")
+    // ---- 2. Quét khuôn mặt (nhận diện ngay trong app bằng camera trước)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      IconBadge(Icons.Filled.Face, MaterialTheme.colorScheme.primary)
+      Spacer(Modifier.width(12.dp))
+      Column(Modifier.weight(1f)) {
+        Text("Quét khuôn mặt", style = MaterialTheme.typography.bodyLarge)
+        Text(
+          if (faceEnrolled) "Đã đăng ký khuôn mặt chủ nhà" else "Chưa đăng ký – bấm nút bên dưới để đăng ký",
+          style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
       }
     }
+    Spacer(Modifier.height(10.dp))
+    if (!faceEnrolled) {
+      Button(onClick = { faceRequest = FaceMode.ENROLL to BioAction.LIGHT }, modifier = Modifier.fillMaxWidth()) {
+        Icon(Icons.Filled.Face, contentDescription = null)
+        Spacer(Modifier.width(6.dp))
+        Text("Đăng ký khuôn mặt")
+      }
+    } else {
+      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = { faceRequest = FaceMode.VERIFY to BioAction.LIGHT }, modifier = Modifier.weight(1f)) {
+          Icon(Icons.Filled.Face, contentDescription = null)
+          Spacer(Modifier.width(6.dp))
+          Text("Bật đèn")
+        }
+        // Mở cửa: luồng quét mặt đã có, phần điều khiển khoá cửa sẽ làm sau
+        OutlinedButton(onClick = { faceRequest = FaceMode.VERIFY to BioAction.DOOR }, modifier = Modifier.weight(1f)) {
+          Icon(Icons.Filled.DoorFront, contentDescription = null)
+          Spacer(Modifier.width(6.dp))
+          Text("Mở cửa")
+        }
+      }
+    }
+    // Phương án dự phòng: vân tay của hệ thống (BiometricPrompt)
+    TextButton(onClick = { runBiometric(BioAction.LIGHT) }) {
+      Icon(Icons.Filled.Fingerprint, contentDescription = null)
+      Spacer(Modifier.width(6.dp))
+      Text("Dùng vân tay để bật đèn")
+    }
+  }
+
+  // ---- Màn hình quét mặt
+  faceRequest?.let { (mode, action) ->
+    FaceScanDialog(
+      mode = mode,
+      threshold = s.faceThreshold,
+      title = if (mode == FaceMode.ENROLL) "Đăng ký khuôn mặt" else if (action == BioAction.DOOR) "Quét mặt để mở cửa" else "Quét mặt để bật đèn",
+      onDismiss = { faceRequest = null },
+      onResult = { ok, msg ->
+        faceRequest = null
+        faceEnrolled = faceStore.isEnrolled()
+        when {
+          mode == FaceMode.ENROLL -> vm.showMessage(if (ok) "Đã đăng ký khuôn mặt. Bấm \"Bật đèn\" để thử" else msg)
+          ok -> vm.onBiometricSuccess(action, method = "khuôn mặt")
+          else -> vm.showMessage(msg)
+        }
+      }
+    )
   }
 }
