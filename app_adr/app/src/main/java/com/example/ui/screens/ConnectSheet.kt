@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.provider.Settings
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -59,15 +61,33 @@ import com.example.ui.theme.LampOn
 import com.example.ui.theme.StatusOnline
 import com.example.viewmodel.MainViewModel
 
-/** Danh sách quyền Bluetooth cần xin theo phiên bản Android. */
+/**
+ * Danh sách quyền cần xin để quét BLE.
+ * QUAN TRỌNG: Manifest khai báo BLUETOOTH_SCAN KHÔNG có cờ "neverForLocation", nên kể cả
+ * Android 12+ vẫn phải có quyền Vị trí chính xác, nếu không Android trả về danh sách quét RỖNG.
+ */
 private fun blePermissions(): Array<String> =
   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    arrayOf(
+      Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
+      Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
+    )
   else
-    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)   // Android 11 trở xuống: quét BLE cần quyền vị trí
+    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
 
-private fun hasPermissions(ctx: Context) = blePermissions().all {
-  ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED
+/** Đủ quyền để quét: Bluetooth (Android 12+) + Vị trí chính xác. */
+private fun hasPermissions(ctx: Context): Boolean {
+  fun ok(p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
+  val bt = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+    (ok(Manifest.permission.BLUETOOTH_SCAN) && ok(Manifest.permission.BLUETOOTH_CONNECT))
+  return bt && ok(Manifest.permission.ACCESS_FINE_LOCATION)
+}
+
+/** Dịch vụ Vị trí (GPS) có đang bật không – nhiều máy tắt Vị trí thì không quét ra BLE. */
+private fun locationOn(ctx: Context): Boolean {
+  val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return true
+  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm.isLocationEnabled
+  else lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
 }
 
 private fun bluetoothOn(ctx: Context): Boolean =
@@ -84,20 +104,30 @@ private fun bluetoothOn(ctx: Context): Boolean =
 fun ConnectSheet(vm: MainViewModel, onDismiss: () -> Unit) {
   val ctx = LocalContext.current
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-  val devices by vm.devices.collectAsStateWithLifecycle()
+  val projectDevices by vm.devices.collectAsStateWithLifecycle()
+  val allDevices by vm.allDevices.collectAsStateWithLifecycle()
+  var showAll by remember { mutableStateOf(false) }      // Hiện cả thiết bị không nhận ra là ESP32
+  val devices = if (showAll) allDevices else projectDevices
   val status by vm.connectionStatus.collectAsStateWithLifecycle()
 
   var granted by remember { mutableStateOf(hasPermissions(ctx)) }
   var btOn by remember { mutableStateOf(bluetoothOn(ctx)) }
+  var locOn by remember { mutableStateOf(locationOn(ctx)) }
 
   // Trình xin quyền
   val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
     granted = hasPermissions(ctx)
     btOn = bluetoothOn(ctx)
+    locOn = locationOn(ctx)
   }
   // Trình yêu cầu bật Bluetooth
   val enableBtLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
     btOn = bluetoothOn(ctx)
+  }
+  // Mở màn hình bật Vị trí; quay lại thì kiểm tra lại và quét
+  val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    locOn = locationOn(ctx)
+    if (granted && btOn) vm.startScan()
   }
 
   // Mở bảng: chưa có quyền thì xin ngay
@@ -122,7 +152,7 @@ fun ConnectSheet(vm: MainViewModel, onDismiss: () -> Unit) {
       when {
         // ---- Chưa có quyền
         !granted -> Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-          EmptyState(Icons.Filled.BluetoothDisabled, "Ứng dụng cần quyền Bluetooth để tìm thiết bị")
+          EmptyState(Icons.Filled.BluetoothDisabled, "Cần quyền Bluetooth và Vị trí để tìm thiết bị BLE")
           Button(onClick = { permLauncher.launch(blePermissions()) }) { Text("Cấp quyền") }
         }
         // ---- Bluetooth đang tắt
@@ -135,22 +165,39 @@ fun ConnectSheet(vm: MainViewModel, onDismiss: () -> Unit) {
         }
         // ---- Danh sách thiết bị tìm thấy
         else -> {
+          if (!locOn) {
+            // Vị trí tắt: nhiều máy (Xiaomi, Oppo, Android ≤ 11) sẽ không trả kết quả quét
+            Card(
+              shape = RoundedCornerShape(14.dp),
+              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+              modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            ) {
+              Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Vị trí (GPS) đang tắt – có thể không tìm thấy thiết bị",
+                  style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                  locationLauncher.launch(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                }) { Text("Bật") }
+              }
+            }
+          }
           LazyColumn(
             modifier = Modifier.heightIn(max = 420.dp),
             contentPadding = PaddingValues(vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
           ) {
             if (devices.isEmpty()) {
-              item { EmptyState(Icons.Filled.SearchOff, "Đang tìm... Hãy bật nguồn Node S / Node A") }
+              item { EmptyState(Icons.Filled.SearchOff, if (showAll) "Đang tìm thiết bị BLE..." else "Đang tìm Node S / Node A... Không thấy thì bấm \"Hiện tất cả\"") }
             } else {
-              items(devices.sortedByDescending { it.rssi }) { d ->
-                DeviceRow(d) { vm.connect(d); onDismiss() }
+              items(devices) { d ->
+                DeviceRow(d) { vm.stopScan(); vm.connect(d); onDismiss() }   // Dừng quét trước rồi mới kết nối (nhanh hơn)
               }
             }
           }
           Spacer(Modifier.size(8.dp))
-          Row {
+          Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { vm.stopScan(); vm.startScan() }) { Text("Quét lại") }
+            TextButton(onClick = { showAll = !showAll }) { Text(if (showAll) "Chỉ ESP32" else "Hiện tất cả") }
             Spacer(Modifier.weight(1f))
             TextButton(onClick = onDismiss) { Text("Đóng") }
           }

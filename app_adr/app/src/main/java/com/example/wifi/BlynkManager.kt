@@ -55,6 +55,19 @@ class BlynkManager {
       }
     }
 
+  /**
+   * Ghi nhiều chân ảo trong MỘT request (Blynk batch API), dùng cho "Bật/Tắt tất cả".
+   * Nhanh hơn gửi 4 request; Node S nhận 4 giá trị gần như cùng lúc nên gộp thành 1 lệnh ALL_ON/OFF.
+   */
+  suspend fun writeLeds(host: String, token: String, ledNumbers: List<Int>, on: Boolean): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val pins = ledNumbers.joinToString("&") { "V$it=${if (on) 1 else 0}" }
+        get("${baseUrl(host)}/batch/update?token=${token.trim()}&$pins")
+        Unit
+      }
+    }
+
   /** Đọc trạng thái 4 đèn V1..V4. Phần tử null = đọc lỗi / chưa có giá trị. */
   suspend fun readLeds(host: String, token: String): List<Boolean?> = withContext(Dispatchers.IO) {
     (1..4).map { n ->

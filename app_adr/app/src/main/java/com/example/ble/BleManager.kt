@@ -267,8 +267,13 @@ class BleManager(private val context: Context) {
     }
   }
 
+  /**
+   * Bắt đầu quét.
+   * includeClassic = false (mặc định): CHỈ quét BLE. ESP32-S3 không có Bluetooth Classic,
+   * mà dò Classic (startDiscovery) chiếm sóng khoảng 12 s nên BLE quét rất chậm.
+   */
   @SuppressLint("MissingPermission")
-  fun startScan() {
+  fun startScan(includeClassic: Boolean = false) {
     // Ngắt đợt quét cũ để không bị chồng chéo và cộng dồn thiết bị
     stopScan()
 
@@ -294,9 +299,9 @@ class BleManager(private val context: Context) {
       _connectionStatus.value = ConnectionStatus.SCANNING
     }
 
-    // 1. Chỉ lấy thiết bị đã ghép đôi (Bonded) hợp lệ
+    // 1. Chỉ lấy thiết bị đã ghép đôi (Bonded) hợp lệ (chỉ khi quét cả Classic)
     val bondedList = mutableListOf<DiscoveredDevice>()
-    try {
+    if (includeClassic) try {
       adapter.bondedDevices?.forEach { dev ->
         val addr = dev.address ?: return@forEach
         val rawName = dev.name
@@ -329,8 +334,8 @@ class BleManager(private val context: Context) {
     // Làm mới danh sách thiết bị mỗi khi bắt đầu quét lại (chỉ giữ bonded devices ban đầu)
     _discoveredDevices.value = bondedList.distinctBy { it.address.uppercase() }
 
-    // 2. Đăng ký nhận Bluetooth Classic và bắt đầu Discovery
-    try {
+    // 2. Đăng ký nhận Bluetooth Classic và bắt đầu Discovery (chỉ khi cần)
+    if (includeClassic) try {
       if (!isClassicReceiverRegistered) {
         val filter = IntentFilter().apply {
           addAction(BluetoothDevice.ACTION_FOUND)
@@ -450,6 +455,11 @@ class BleManager(private val context: Context) {
     val idx = current.indexOfFirst { it.address.equals(normAddr, ignoreCase = true) }
     if (idx >= 0) {
       val existing = current[idx]
+      // Giảm cập nhật giao diện: RSSI đổi < 4 dBm và tên không đổi thì bỏ qua
+      // (ESP32 quảng bá ~10 gói/giây, cập nhật hết sẽ làm danh sách giật, lag)
+      if (kotlin.math.abs(existing.rssi - device.rssi) < 4 &&
+        (device.name == existing.name || device.name.contains("("))
+      ) return
       // Nếu thiết bị đã có trong danh sách thì cập nhật RSSI và ưu tiên giữ tên thực tế
       val bestName = if (existing.name.contains("(") && !device.name.contains("(")) {
         device.name
