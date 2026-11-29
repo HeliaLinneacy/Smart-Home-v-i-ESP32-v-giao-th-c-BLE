@@ -4,7 +4,7 @@
  * ----------------------------------------------------------------------------
  *  Cách hoạt động:
  *   1. loop() gọi logSync.add(...) -> bản ghi được đưa vào HÀNG ĐỢI RAM
- *      (không chờ mạng, không làm chậm BLE/Blynk).
+ *      (không chờ mạng, không làm chậm BLE).
  *   2. Task nền lấy bản ghi từ hàng đợi và GHI NGAY VÀO FLASH (file
  *      /pending_logs.txt trên LittleFS). Nhờ vậy dù mất Wi-Fi hay mất điện,
  *      nhật ký vẫn còn.
@@ -21,8 +21,11 @@
  *      alter table public.system_logs add column if not exists event_time timestamptz;
  *  Nếu chưa thêm cột, code tự phát hiện (lỗi 400) và gửi không kèm event_time.
  *
- *  Trong Arduino IDE: Tools > Partition Scheme chọn loại CÓ "SPIFFS"
- *  (ví dụ "Default 4MB with spiffs" hoặc "Huge APP ... /1MB SPIFFS").
+ *  Trong Arduino IDE (ESP32-S3 N16R8): Flash Size 16MB,
+ *  Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)".
+ *
+ *  Tối ưu v4: giữ 1 kết nối HTTPS dùng lại (keep-alive) thay vì bắt tay TLS mỗi lần
+ *  (mỗi lần bắt tay mất 1–2 s) -> log lên CSDL gần như ngay lập tức.
  * ============================================================================
  */
 #pragma once
@@ -65,7 +68,7 @@ public:
         }
 
         queue_ = xQueueCreate(RAM_QUEUE_LEN, sizeof(LogRecord));
-        xTaskCreatePinnedToCore(taskEntry, "LogSyncTask", 10240, this, 1, nullptr, 0);
+        xTaskCreatePinnedToCore(taskEntry, "LogSyncTask", 12288, this, 1, nullptr, 0);
     }
 
     // Thêm một bản ghi (gọi từ loop). Không chờ mạng, trả về ngay.
@@ -109,6 +112,8 @@ private:
     std::vector<LogRecord> ram_;            // Bộ đệm RAM dự phòng khi không có LittleFS
     uint32_t retryDelayMs_ = 0;             // Thời gian chờ trước lần thử gửi tiếp theo
     uint32_t lastAttemptMs_ = 0;
+    WiFiClientSecure client_;               // Kết nối TLS dùng lại giữa các lần gửi
+    HTTPClient https_;
 
     // ---------------------------------------------------------------- tiện ích
     // Chép chuỗi và thay tab/xuống dòng bằng khoảng trắng (vì file dùng tab làm dấu phân cách)
@@ -247,18 +252,17 @@ private:
         String payload;
         serializeJson(doc, payload);
 
-        WiFiClientSecure client;
-        client.setInsecure();                       // Bỏ kiểm tra chứng chỉ (mô hình thử nghiệm)
-        HTTPClient https;
-        if (!https.begin(client, url_)) return -1;
-        https.setTimeout(8000);
-        https.addHeader("Content-Type", "application/json");
-        https.addHeader("apikey", apiKey_);
-        https.addHeader("Authorization", "Bearer " + apiKey_);
-        https.addHeader("Prefer", "return=minimal");
-        int code = https.POST(payload);
-        if (code >= 400) Serial.printf("[SYNC] HTTP %d: %s\n", code, https.getString().c_str());
-        https.end();
+        // Dùng lại kết nối HTTPS cũ (setReuse) -> không phải bắt tay TLS lại
+        if (!https_.begin(client_, url_)) return -1;
+        https_.setTimeout(8000);
+        https_.addHeader("Content-Type", "application/json");
+        https_.addHeader("apikey", apiKey_);
+        https_.addHeader("Authorization", "Bearer " + apiKey_);
+        https_.addHeader("Prefer", "return=minimal");
+        int code = https_.POST(payload);
+        if (code >= 400) Serial.printf("[SYNC] HTTP %d: %s\n", code, https_.getString().c_str());
+        https_.end();                               // Với setReuse(true): giữ kết nối mở cho lần sau
+        if (code < 0) client_.stop();               // Lỗi kết nối: đóng hẳn, lần sau mở lại
         return code;
     }
 
@@ -295,6 +299,8 @@ private:
 
     // Vòng lặp của task nền
     void run() {
+        client_.setInsecure();                      // Bỏ kiểm tra chứng chỉ (mô hình thử nghiệm)
+        https_.setReuse(true);                      // Giữ kết nối keep-alive
         LogRecord r;
         for (;;) {
             // 1. Chuyển mọi bản ghi mới từ hàng đợi RAM vào bộ đệm flash
