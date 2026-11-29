@@ -136,6 +136,8 @@ static void notifyPhone(const String& text) {
     pGatewayChar->notify();
 }
 
+static void applyCommandToState(const String& cmd);   // Khai báo trước (định nghĩa ở phần XỬ LÝ SỰ KIỆN)
+
 // ============================== HMAC =======================================
 // Tính HMAC-SHA256 rút gọn 8 ký tự hex (giống hệt Node A, Node B)
 String computeShortHMAC(const String& message) {
@@ -294,7 +296,15 @@ bool sendCommandToNodeA(const String& command) {
         Serial.println(success ? "[NODE S -> NODE A] Đã gửi: " + command
                                : "[NODE S -> NODE A] Gửi thất bại: " + command);
     }
-    if (!success) notifyPhone("ERR:" + command);   // Báo điện thoại lệnh không tới được Node A
+    if (success) {
+        // Ghi lệnh thành công -> cập nhật trạng thái và báo điện thoại NGAY,
+        // không phải chờ gói quảng bá LOG/ST của Node A (nhanh hơn ~1–2 s)
+        applyCommandToState(command);
+        notifyPhone("OK:" + command);
+        notifyPhone("STATE:" + ledStateString());
+    } else {
+        notifyPhone("ERR:" + command);              // Báo điện thoại lệnh không tới được Node A
+    }
     pScan->start(0, false, false);
     return success;
 }
@@ -366,16 +376,21 @@ static void updateLedState(uint8_t index, bool isOn) {
     if (Blynk.connected()) Blynk.virtualWrite(BLYNK_LED_VPINS[index], v);
 }
 
-// Node A vừa thực thi lệnh: nháy LED, cập nhật trạng thái, ghi nhật ký
-static void handleNodeALog(uint32_t logId, const String& cmd) {
-    Serial.printf("\n[NODE S] LOG Node A #%u: %s\n", logId, cmd.c_str());
-    flashSignalLed();
+// Áp dụng một lệnh (ALL_ON/ALL_OFF/LEDn_ON/OFF) vào bộ nhớ trạng thái đèn
+static void applyCommandToState(const String& cmd) {
     if (cmd == "ALL_ON" || cmd == "ALL_OFF") {
         for (uint8_t i = 0; i < LED_COUNT; i++) updateLedState(i, cmd == "ALL_ON");
     } else {
         int index; bool isOn;
         if (parseLedCommand(cmd, index, isOn)) updateLedState(index, isOn);
     }
+}
+
+// Node A vừa thực thi lệnh: nháy LED, cập nhật trạng thái, ghi nhật ký
+static void handleNodeALog(uint32_t logId, const String& cmd) {
+    Serial.printf("\n[NODE S] LOG Node A #%u: %s\n", logId, cmd.c_str());
+    flashSignalLed();
+    applyCommandToState(cmd);
     notifyPhone("STATE:" + ledStateString());
     logSync.add("NODE_A", cmd, describeNodeACommand(cmd, logId));
 }
@@ -406,10 +421,40 @@ static void processGatewayEvents() {
     }
 }
 
-// Mỗi vòng lặp gửi tối đa một lệnh sang Node A để không chặn Blynk quá lâu
+// Lấy lệnh trong hàng đợi và gửi sang Node A.
+// Gộp lệnh: "Bật/Tắt tất cả" từ Blynk đến thành 4 lệnh LED1..LED4 rời nhau. Nếu đúng
+// 4 đèn cùng bật (hoặc cùng tắt) thì gửi 1 lệnh ALL_ON/ALL_OFF, tức là chỉ kết nối Node A
+// 1 lần thay vì 4 lần (nhanh hơn khoảng 3–4 s).
 static void processBleCommands() {
+    const int MAX_BATCH = 8;
+    String cmds[MAX_BATCH];
+    int n = 0;
     BleCommandItem item;
-    if (xQueueReceive(bleCmdQueue, &item, 0) == pdTRUE) sendCommandToNodeA(String(item.cmd));
+    if (xQueueReceive(bleCmdQueue, &item, 0) != pdTRUE) return;
+    cmds[n++] = String(item.cmd);
+    // Chờ thêm tối đa 30 ms để gom các lệnh đến gần như cùng lúc
+    while (n < MAX_BATCH && xQueueReceive(bleCmdQueue, &item, pdMS_TO_TICKS(30)) == pdTRUE) {
+        cmds[n++] = String(item.cmd);
+    }
+
+    if (n == LED_COUNT) {
+        bool seen[LED_COUNT] = {false, false, false, false};
+        bool firstOn = false, mergeable = true;
+        for (int i = 0; i < n && mergeable; i++) {
+            int index; bool isOn;
+            if (!parseLedCommand(cmds[i], index, isOn) || seen[index] || (i > 0 && isOn != firstOn)) {
+                mergeable = false;
+            } else {
+                seen[index] = true;
+                if (i == 0) firstOn = isOn;
+            }
+        }
+        if (mergeable) {
+            sendCommandToNodeA(firstOn ? "ALL_ON" : "ALL_OFF");
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) sendCommandToNodeA(cmds[i]);   // Không gộp được: gửi lần lượt
 }
 
 // Trả lời lệnh STATUS và định kỳ báo số nhật ký đang chờ đẩy lên CSDL
