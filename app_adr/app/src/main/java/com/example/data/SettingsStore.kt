@@ -14,7 +14,12 @@ data class AppSettings(
   val autoReconnect: Boolean = true,      // Tự kết nối lại BLE khi bị rớt
   val motionNotification: Boolean = true, // Hiện thông báo hệ thống khi có chuyển động
   val lastDeviceName: String = "",        // Thiết bị BLE kết nối gần nhất
-  val lastDeviceAddress: String = ""
+  val lastDeviceAddress: String = "",
+  // ---- Tiện ích thông minh
+  val proximityEnabled: Boolean = false,  // Đến gần thì tự bật đèn
+  val proximityThreshold: Int = -65,      // Ngưỡng RSSI (dBm) coi là "ở gần"
+  val proximityTarget: Int = 0,           // Đèn được bật khi đến gần: 0 = tất cả, 1..4 = từng đèn
+  val bioTarget: Int = 0                  // Đèn được bật sau khi quét mặt/vân tay: 0 = tất cả, 1..4
 ) {
   companion object {
     const val DEFAULT_SUPABASE_KEY =
@@ -38,7 +43,11 @@ class SettingsStore(context: Context) {
       autoReconnect = prefs.getBoolean("auto_reconnect", d.autoReconnect),
       motionNotification = prefs.getBoolean("motion_notification", d.motionNotification),
       lastDeviceName = prefs.getString("last_device_name", "") ?: "",
-      lastDeviceAddress = prefs.getString("last_device_address", "") ?: ""
+      lastDeviceAddress = prefs.getString("last_device_address", "") ?: "",
+      proximityEnabled = prefs.getBoolean("proximity_enabled", d.proximityEnabled),
+      proximityThreshold = prefs.getInt("proximity_threshold", d.proximityThreshold),
+      proximityTarget = prefs.getInt("proximity_target", d.proximityTarget),
+      bioTarget = prefs.getInt("bio_target", d.bioTarget)
     )
   }
 
@@ -55,6 +64,10 @@ class SettingsStore(context: Context) {
       .putBoolean("motion_notification", s.motionNotification)
       .putString("last_device_name", s.lastDeviceName)
       .putString("last_device_address", s.lastDeviceAddress)
+      .putBoolean("proximity_enabled", s.proximityEnabled)
+      .putInt("proximity_threshold", s.proximityThreshold)
+      .putInt("proximity_target", s.proximityTarget)
+      .putInt("bio_target", s.bioTarget)
       .apply()
   }
 }

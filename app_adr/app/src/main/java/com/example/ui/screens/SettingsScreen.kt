@@ -16,6 +16,12 @@ import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Slider
+import kotlin.math.roundToInt
+import com.example.proximity.ProximityDetector
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -47,6 +53,7 @@ import com.example.ui.components.SectionCard
 import com.example.viewmodel.MainViewModel
 
 /** Tab "Cài đặt": Bluetooth, thông báo, cấu hình Blynk / Supabase, xoá dữ liệu, giới thiệu. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: MainViewModel) {
   val s by vm.settings.collectAsStateWithLifecycle()
@@ -75,6 +82,32 @@ fun SettingsScreen(vm: MainViewModel) {
       SwitchRow("Thông báo khi có chuyển động", "Hiện thông báo hệ thống kể cả khi app chạy nền", s.motionNotification) { v ->
         vm.updateSettings { it.copy(motionNotification = v) }
       }
+    }
+
+    // ---- Tiện ích thông minh
+    SectionCard(title = "Tiện ích thông minh", icon = Icons.Filled.AutoAwesome) {
+      SwitchRow("Đến gần tự bật đèn", "Chỉ hoạt động khi app đang mở", s.proximityEnabled) { vm.setProximityEnabled(it) }
+      Spacer(Modifier.height(6.dp))
+      // Ngưỡng RSSI: kéo sang phải = phải đứng gần hơn mới bật
+      var threshold by remember(s.proximityThreshold) { mutableStateOf(s.proximityThreshold.toFloat()) }
+      val th = threshold.roundToInt()
+      Text("Ngưỡng \"ở gần\": $th dBm (${ProximityDetector.distanceLabel(th.toDouble())})",
+        style = MaterialTheme.typography.bodyLarge)
+      Slider(
+        value = threshold,
+        onValueChange = { threshold = it },                                   // Kéo: chỉ đổi hiển thị
+        onValueChangeFinished = { vm.updateSettings { it.copy(proximityThreshold = th) } }, // Thả tay: lưu
+        valueRange = -90f..-45f,
+        steps = 44
+      )
+      Text("Mẹo: đứng ở vị trí muốn đèn bật, xem RSSI ở Trang chủ rồi đặt ngưỡng thấp hơn khoảng 3–5 dBm.",
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Spacer(Modifier.height(10.dp))
+      Text("Đèn bật khi đến gần", style = MaterialTheme.typography.bodyLarge)
+      TargetChips(s.proximityTarget) { t -> vm.updateSettings { it.copy(proximityTarget = t) } }
+      Spacer(Modifier.height(10.dp))
+      Text("Đèn bật sau khi quét mặt / vân tay", style = MaterialTheme.typography.bodyLarge)
+      TargetChips(s.bioTarget) { t -> vm.updateSettings { it.copy(bioTarget = t) } }
     }
 
     // ---- Cloud
@@ -132,6 +165,18 @@ fun SettingsScreen(vm: MainViewModel) {
       confirmButton = { TextButton(onClick = { vm.clearLocalData(); confirmClear = false }) { Text("Xoá") } },
       dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Huỷ") } }
     )
+  }
+}
+
+/** Hàng chip chọn đèn: Tất cả / Đèn 1..4 (cuộn ngang nếu màn hình hẹp). */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun TargetChips(selected: Int, onSelect: (Int) -> Unit) {
+  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    (0..4).forEach { t ->
+      FilterChip(selected = selected == t, onClick = { onSelect(t) },
+        label = { Text(if (t == 0) "Tất cả" else "Đèn $t") })
+    }
   }
 }
 

@@ -14,6 +14,9 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.CloudLog
 import com.example.data.local.LocalEvent
 import com.example.data.remote.SupabaseApi
+import com.example.proximity.ProximityDetector
+import com.example.proximity.Zone
+import com.example.security.BioAction
 import com.example.wifi.BlynkManager
 import com.example.wifi.BlynkStatus
 import com.example.wifi.ControlChannel
@@ -49,6 +52,15 @@ data class LedUi(
 data class MotionAlert(val id: Long, val time: Long, val source: String)
 
 /** Trạng thái đồng bộ nhật ký từ Supabase về điện thoại. */
+/** Trạng thái chức năng "đến gần tự bật đèn" để hiển thị. */
+data class ProximityUi(
+  val enabled: Boolean = false,
+  val rssi: Int? = null,            // RSSI đã làm mượt (dBm); null = không thấy thiết bị
+  val zone: Zone = Zone.UNKNOWN,
+  val armed: Boolean = true,        // true = lần đến gần tới sẽ bật đèn
+  val distance: String = ""         // Khoảng cách ước lượng
+)
+
 data class SyncUi(
   val isSyncing: Boolean = false,
   val lastSuccess: Long = 0L,
@@ -136,6 +148,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   val messages: SharedFlow<String> = _messages.asSharedFlow()   // Thông báo ngắn (Snackbar)
 
   private var userDisconnected = false
+
+  // ---- Đến gần tự bật đèn
+  private val detector = ProximityDetector()
+  private val _proximity = MutableStateFlow(ProximityUi())
+  val proximity: StateFlow<ProximityUi> = _proximity.asStateFlow()
+  private var lastSeenAt = 0L               // Lần cuối nhận được RSSI của thiết bị
+  private var lastProximityConnect = 0L     // Chống gọi kết nối dồn dập khi quét thấy thiết bị
+  private var pendingProximity = false      // Đã phát hiện đến gần nhưng chưa kết nối xong để gửi lệnh
   private var reconnectJob: Job? = null
   private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
@@ -166,7 +186,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       isOnline.collect { online -> if (online) refreshCloudLogs(silent = true) }
     }
-    // 5. Đồng bộ nhật ký định kỳ mỗi 30 s
+    // 5. Đến gần tự bật đèn: RSSI khi đang kết nối
+    viewModelScope.launch { bleManager.connectedRssi.collect { onProximityRssi(it) } }
+    // 6. Đến gần tự bật đèn: RSSI khi quét (lúc chưa kết nối) – chỉ xét đúng thiết bị đã dùng gần nhất
+    viewModelScope.launch {
+      bleManager.scanRssi.collect { (addr, rssi) ->
+        val s = settings.value
+        if (s.proximityEnabled && addr.equals(s.lastDeviceAddress, ignoreCase = true)) {
+          onProximityRssi(rssi)
+          connectForProximity()
+        }
+      }
+    }
+    // 7. Vòng lặp 1,5 s: đang kết nối thì đọc RSSI, chưa kết nối thì quét định kỳ để tìm thiết bị
+    viewModelScope.launch {
+      var lastScan = 0L
+      while (isActive) {
+        val s = settings.value
+        if (s.proximityEnabled && s.lastDeviceAddress.isNotBlank()) {
+          detector.nearThreshold = s.proximityThreshold
+          val now = System.currentTimeMillis()
+          when (connectionStatus.value) {
+            ConnectionStatus.CONNECTED -> bleManager.readRssi()
+            ConnectionStatus.DISCONNECTED ->
+              if (!_reconnecting.value && now - lastScan > 20_000) { lastScan = now; bleManager.startScan() }
+            else -> Unit
+          }
+          // Quá 8 s không nhận được RSSI -> coi như đang ở xa
+          if (now - lastSeenAt > 8_000) { detector.onLost(now); publishProximity() }
+        }
+        delay(1500)
+      }
+    }
+    // 8. Đồng bộ nhật ký định kỳ mỗi 30 s
     viewModelScope.launch {
       while (isActive) {
         delay(30_000)
@@ -210,6 +262,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       delay(600)                                   // Chờ bật Notify xong
       bleManager.send("STATUS\n")
+      // Kết nối được là nhờ phát hiện đến gần -> gửi lệnh bật đèn đang chờ
+      if (pendingProximity) {
+        delay(800)
+        pendingProximity = false
+        turnOnTarget(settings.value.proximityTarget)
+      }
     }
     _messages.tryEmit("Đã kết nối ${connectedName.value ?: "thiết bị"}")
   }
@@ -340,6 +398,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     if (connectionStatus.value == ConnectionStatus.CONNECTED) bleManager.send("STATUS\n")
     else viewModelScope.launch { pollBlynk(force = true) }
   }
+
+  // ================================================================ tiện ích: đến gần / sinh trắc học
+  /** Bật đèn theo lựa chọn: 0 = tất cả, 1..4 = đèn tương ứng. */
+  private fun turnOnTarget(target: Int) {
+    if (target in 1..4) setLed(target, true) else setAll(true)
+  }
+
+  private fun targetLabel(target: Int) = if (target in 1..4) "đèn $target" else "tất cả đèn"
+
+  /** Nhận 1 mẫu RSSI (khi kết nối hoặc khi quét); đủ điều kiện "đến gần" thì bật đèn. */
+  private fun onProximityRssi(rssi: Int) {
+    if (!settings.value.proximityEnabled) return
+    val now = System.currentTimeMillis()
+    lastSeenAt = now
+    detector.nearThreshold = settings.value.proximityThreshold
+    if (detector.onRssi(rssi, now)) fireProximity()
+    publishProximity()
+  }
+
+  /** Vừa phát hiện người dùng đến gần. */
+  private fun fireProximity() {
+    val target = settings.value.proximityTarget
+    _messages.tryEmit("Bạn đã đến gần – bật ${targetLabel(target)}")
+    logLocal("COMMAND", "Đến gần (RSSI ${detector.smoothed?.toInt()} dBm) -> bật ${targetLabel(target)}", source = "Proximity")
+    if (connectionStatus.value == ConnectionStatus.CONNECTED) {
+      turnOnTarget(target)
+      return
+    }
+    // Chưa kết nối BLE: kết nối rồi gửi trong onConnected; quá 12 s vẫn chưa được thì thử qua Blynk
+    pendingProximity = true
+    connectForProximity(force = true)
+    viewModelScope.launch {
+      delay(12_000)
+      if (pendingProximity && channel.value == ControlChannel.BLYNK) {
+        pendingProximity = false
+        turnOnTarget(target)
+      }
+    }
+  }
+
+  /** Quét thấy thiết bị quen khi đang chưa kết nối -> kết nối luôn để theo dõi RSSI chính xác hơn. */
+  private fun connectForProximity(force: Boolean = false) {
+    val s = settings.value
+    val now = System.currentTimeMillis()
+    val idle = connectionStatus.value == ConnectionStatus.DISCONNECTED || connectionStatus.value == ConnectionStatus.SCANNING
+    if (!idle || _reconnecting.value || s.lastDeviceAddress.isBlank()) return
+    if (userDisconnected && !force) return               // Người dùng chủ động ngắt thì chỉ kết nối khi thật sự đến gần
+    if (now - lastProximityConnect < 10_000) return
+    lastProximityConnect = now
+    bleManager.stopScan()
+    applyUuidsFor(s.lastDeviceName)
+    bleManager.connectByAddress(s.lastDeviceName, s.lastDeviceAddress)
+  }
+
+  private fun publishProximity() {
+    val avg = detector.smoothed
+    _proximity.value = ProximityUi(
+      enabled = settings.value.proximityEnabled,
+      rssi = avg?.toInt(),
+      zone = detector.zone,
+      armed = detector.armed,
+      distance = avg?.let { ProximityDetector.distanceLabel(it) } ?: ""
+    )
+  }
+
+  /** Bật/tắt chức năng đến gần tự bật đèn. */
+  fun setProximityEnabled(on: Boolean) {
+    settingsStore.update { it.copy(proximityEnabled = on) }
+    detector.reset()
+    lastSeenAt = 0L
+    pendingProximity = false
+    publishProximity()
+    if (on && settings.value.lastDeviceAddress.isBlank()) {
+      _messages.tryEmit("Hãy kết nối Node S hoặc Node A một lần để app ghi nhớ thiết bị")
+    }
+  }
+
+  /** Quét khuôn mặt / vân tay thành công. */
+  fun onBiometricSuccess(action: BioAction) {
+    when (action) {
+      BioAction.LIGHT -> {
+        val target = settings.value.bioTarget
+        logLocal("COMMAND", "Xác thực sinh trắc học -> bật ${targetLabel(target)}", source = "Biometric")
+        turnOnTarget(target)
+      }
+      BioAction.DOOR -> {
+        // TODO (phát triển sau): gửi lệnh mở cửa có ký HMAC + mã chống phát lại, ví dụ "DOOR_OPEN:<nonce>|<hmac>"
+        logLocal("COMMAND", "Xác thực sinh trắc học -> yêu cầu mở cửa", source = "Biometric")
+        _messages.tryEmit("Xác thực thành công. Chức năng mở cửa đang được phát triển")
+      }
+    }
+  }
+
+  fun onBiometricError(message: String) { _messages.tryEmit(message) }
 
   // ================================================================ Blynk
   /** Kiểm tra Blynk; nếu không dùng BLE thì đọc trạng thái đèn từ V1..V4. */

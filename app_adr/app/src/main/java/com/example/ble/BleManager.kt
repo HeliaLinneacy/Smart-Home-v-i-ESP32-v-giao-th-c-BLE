@@ -132,6 +132,17 @@ class BleManager(private val context: Context) {
   private val _connectedDeviceType = MutableStateFlow<DeviceType>(DeviceType.BLE)
   val connectedDeviceType: StateFlow<DeviceType> = _connectedDeviceType.asStateFlow()
 
+  // RSSI (cường độ sóng, dBm) dùng cho chức năng "đến gần tự bật đèn"
+  //  - connectedRssi: đọc định kỳ khi đang kết nối (readRssi)
+  //  - scanRssi: (địa chỉ MAC, RSSI) mỗi khi quét thấy thiết bị
+  private val _connectedRssi = MutableSharedFlow<Int>(extraBufferCapacity = 16)
+  val connectedRssi: SharedFlow<Int> = _connectedRssi.asSharedFlow()
+  private val _scanRssi = MutableSharedFlow<Pair<String, Int>>(extraBufferCapacity = 64)
+  val scanRssi: SharedFlow<Pair<String, Int>> = _scanRssi.asSharedFlow()
+
+  // Hẹn giờ tự dừng quét (giữ tham chiếu để huỷ khi bắt đầu đợt quét mới)
+  private val stopScanRunnable = Runnable { stopScan() }
+
   private val _discoveredDevices = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
   val discoveredDevices: StateFlow<List<DiscoveredDevice>> = _discoveredDevices.asStateFlow()
 
@@ -348,9 +359,8 @@ class BleManager(private val context: Context) {
     } catch (_: Exception) {}
 
     // Tự động dừng quét sau 10 giây để tránh tốn pin và ổn định danh sách
-    mainHandler.postDelayed({
-      stopScan()
-    }, 10000)
+    mainHandler.removeCallbacks(stopScanRunnable)
+    mainHandler.postDelayed(stopScanRunnable, 10000)
   }
 
   @SuppressLint("MissingPermission")
@@ -383,6 +393,7 @@ class BleManager(private val context: Context) {
       result?.let { res ->
         val dev = res.device
         val addr = dev.address ?: return
+        _scanRssi.tryEmit(addr to res.rssi)          // Báo RSSI cho bộ phát hiện đến gần
         val rawName = dev.name ?: res.scanRecord?.deviceName
         val serviceUuids = res.scanRecord?.serviceUuids?.map { it.uuid.toString().lowercase() } ?: emptyList()
         val isEspUartService = serviceUuids.any { it.contains("6e400001") || it.contains("4fafc201") }
@@ -807,7 +818,20 @@ class BleManager(private val context: Context) {
     }
   }
 
+  /** Yêu cầu đọc RSSI của kết nối hiện tại; kết quả trả về qua connectedRssi. */
+  @SuppressLint("MissingPermission")
+  fun readRssi(): Boolean = try {
+    bluetoothGatt?.readRemoteRssi() == true
+  } catch (_: SecurityException) {
+    false
+  }
+
   private val gattCallback = object : BluetoothGattCallback() {
+    // Kết quả đọc RSSI khi đang kết nối
+    override fun onReadRemoteRssi(gatt: BluetoothGatt?, rssi: Int, status: Int) {
+      if (status == BluetoothGatt.GATT_SUCCESS) _connectedRssi.tryEmit(rssi)
+    }
+
     @SuppressLint("MissingPermission")
     override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
       if (newState == BluetoothProfile.STATE_CONNECTED) {

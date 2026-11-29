@@ -138,6 +138,9 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
       }
     }
 
+    // ---- Tiện ích: đến gần tự bật đèn + sinh trắc học
+    SmartCard(vm)
+
     // ---- Đồng bộ dữ liệu
     SectionCard(title = "Đồng bộ dữ liệu", icon = Icons.Filled.CloudSync) {
       InfoRow("Internet điện thoại", if (isOnline) "Đang có mạng" else "Mất mạng",

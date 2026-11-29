@@ -30,3 +30,24 @@ App cũng có lớp đệm riêng: nhật ký Supabase được lưu vào Room (
 Tự theo chế độ sáng/tối của điện thoại. Mở bằng Android Studio → Sync Gradle → Run.
 
 Giao thức BLE (Notify từ thiết bị → app): `STATE:1010`, `OK:<lệnh>`, `ERR:<lệnh>`, `ALERT:MOTION:<id>`, `SYNC:<số log chờ>`. App gửi: `LED1_ON` … `LED4_OFF`, `ALL_ON`, `ALL_OFF`, `STATUS`.
+
+## 5. Tiện ích thông minh (v3.1)
+Vào **Trang chủ → thẻ "Tiện ích thông minh"**. Chỉnh chi tiết ở **Cài đặt → Tiện ích thông minh**. Không phải nạp lại firmware vì app chỉ gửi các lệnh cũ (`ALL_ON`, `LEDn_ON`).
+
+### 5.1 Đến gần tự bật đèn
+- App đo RSSI (cường độ sóng BLE) của thiết bị kết nối gần nhất, nên dùng Node S:
+  - Đang kết nối thì đọc RSSI mỗi 1,5 giây.
+  - Chưa kết nối thì cứ 20 giây quét một lần. Thấy thiết bị là tự kết nối.
+- Cách lọc nhiễu, để không bật nhầm:
+  - RSSI được làm mượt (EMA), phải ≥ ngưỡng 3 mẫu liên tiếp mới tính là "ở gần".
+  - Có vùng trễ 10 dBm, đứng ngay mép ngưỡng không bị bật tắt liên tục.
+- Mỗi lần về nhà chỉ bật đèn **một lần**. Muốn nó bật lại thì phải rời xa (hoặc mất sóng) ít nhất 30 giây. Hai lần bật cách nhau tối thiểu 2 phút.
+- Cách chỉnh ngưỡng: đứng ở chỗ muốn đèn bật, xem số dBm ở Trang chủ, rồi đặt ngưỡng thấp hơn số đó 3–5 dBm.
+- Giới hạn: chỉ chạy khi app đang mở. Muốn chạy cả khi tắt màn hình thì phải thêm Foreground Service.
+
+### 5.2 Quét mặt / vân tay
+- Dùng `androidx.biometric` (BiometricPrompt). App không nhận ảnh khuôn mặt hay vân tay, hệ điều hành chỉ báo "đúng" hoặc "sai".
+- Mức xác thực:
+  - **Bật đèn** dùng mức `BIOMETRIC_WEAK`.
+  - **Mở cửa** dùng mức `BIOMETRIC_STRONG`. Hiện mới làm xong phần xác thực; lệnh mở cửa để trống ở `MainViewModel.onBiometricSuccess(DOOR)`.
+- Lưu ý: nhiều máy Android (Samsung, Xiaomi, Oppo…) không cho app bên thứ ba dùng mở khoá khuôn mặt, khi đó hộp thoại sẽ dùng vân tay.
