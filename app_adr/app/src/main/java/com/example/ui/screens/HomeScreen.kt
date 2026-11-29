@@ -68,6 +68,7 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
   val connectedName by vm.connectedName.collectAsStateWithLifecycle()
   val channel by vm.channel.collectAsStateWithLifecycle()
   val cloudSt by vm.cloudStatus.collectAsStateWithLifecycle()
+  val nodeSOnline by vm.nodeSOnline.collectAsStateWithLifecycle()
   val reconnecting by vm.reconnecting.collectAsStateWithLifecycle()
   val leds by vm.leds.collectAsStateWithLifecycle()
   val alerts by vm.motionAlerts.collectAsStateWithLifecycle()
@@ -101,7 +102,7 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
     // ---- Thẻ kết nối
     ConnectionCard(
       status = status, name = connectedName, channel = channel,
-      nodeSOnline = cloudSt.deviceOnline, cloudReachable = cloudSt.reachable,
+      nodeSOnline = nodeSOnline, cloudReachable = cloudSt.reachable,
       reconnecting = reconnecting, onConnect = onOpenConnect, onDisconnect = vm::disconnect
     )
 
@@ -145,9 +146,9 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
     SectionCard(title = "Đồng bộ dữ liệu", icon = Icons.Filled.CloudSync) {
       InfoRow("Internet điện thoại", if (isOnline) "Đang có mạng" else "Mất mạng",
         if (isOnline) StatusOnline else StatusOffline)
-      InfoRow("Node S qua Internet", when (cloudSt.deviceOnline) {
+      InfoRow("Node S qua Internet", when (nodeSOnline) {
         true -> "Trực tuyến"; false -> "Ngoại tuyến"; null -> "Chưa rõ"
-      }, when (cloudSt.deviceOnline) {
+      }, when (nodeSOnline) {
         true -> StatusOnline; false -> StatusOffline; null -> MaterialTheme.colorScheme.onSurfaceVariant
       })
       InfoRow("Log Node S chờ đẩy lên CSDL", when (val p = pending) {

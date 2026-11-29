@@ -133,6 +133,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private val _nodeSPending = MutableStateFlow<Int?>(null)   // Số log Node S chưa đẩy được lên CSDL
   val nodeSPending: StateFlow<Int?> = _nodeSPending.asStateFlow()
 
+  /** Wi-Fi của Node S do chính Node S báo qua BLE ("WIFI:1/0"); null = chưa biết (không nối BLE với Node S). */
+  private val _nodeSWifi = MutableStateFlow<Boolean?>(null)
+
+  /**
+   * Node S có đang trực tuyến qua Internet không:
+   *  - Đang nối BLE với Node S và nhận được "WIFI:" -> tin trực tiếp từ Node S (chính xác nhất)
+   *  - Ngược lại -> dựa vào cột last_seen trên Supabase (Node S ghi mỗi 30 s)
+   */
+  val nodeSOnline: StateFlow<Boolean?> = combine(_nodeSWifi, _cloudStatus) { wifi, cs ->
+    wifi ?: cs.deviceOnline
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
   private val _reconnecting = MutableStateFlow(false)
   val reconnecting: StateFlow<Boolean> = _reconnecting.asStateFlow()
 
@@ -306,6 +318,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   /** Bị rớt kết nối ngoài ý muốn: thử kết nối lại tối đa 6 lần, mỗi lần cách 10 s. */
   private fun onDisconnected() {
     outstanding.fill(0)
+    _nodeSWifi.value = null
+    _nodeSPending.value = null
     _pending.value = emptySet()
     val s = settings.value
     if (userDisconnected || !s.autoReconnect || s.lastDeviceAddress.isBlank()) return
@@ -357,6 +371,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _messages.tryEmit("Phát hiện chuyển động #$id")
       }
       line.startsWith("SYNC:") -> _nodeSPending.value = line.removePrefix("SYNC:").toIntOrNull()
+      line.startsWith("WIFI:") -> _nodeSWifi.value = line.removePrefix("WIFI:").trim() == "1"
     }
   }
 

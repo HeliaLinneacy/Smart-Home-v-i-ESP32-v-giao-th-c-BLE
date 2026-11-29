@@ -271,11 +271,12 @@ void nodeALinkTask(void*) {
 
 // ============================== SUPABASE: ĐIỀU KHIỂN QUA WI-FI ===============
 // Thêm header xác thực Supabase cho 1 request
-void addSupabaseHeaders(HTTPClient& http) {
+// returnRows = true: yêu cầu trả về các dòng bị sửa (để biết lệnh PATCH có thật sự ghi được không)
+void addSupabaseHeaders(HTTPClient& http, bool returnRows = false) {
     http.addHeader("apikey", SUPABASE_KEY);
     http.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("Prefer", "return=minimal");
+    http.addHeader("Prefer", returnRows ? "return=representation" : "return=minimal");
 }
 
 // Giờ UTC hiện tại dạng ISO 8601 (rỗng nếu chưa có NTP)
@@ -292,7 +293,8 @@ String isoNowUtc() {
  * Task điều khiển qua Wi-Fi (bảng device_states, dòng id = 1):
  *  - Mỗi 0,7 s GET led1..led4. Cột nào khác giá trị lần trước -> app vừa đổi -> gửi lệnh tới Node A.
  *  - Khi đèn đổi do nguồn khác (BLE) -> PATCH bảng cho khớp trạng thái thật.
- *  - Mỗi 30 s PATCH last_seen (nếu bảng có cột này) để app biết Node S đang trực tuyến.
+ *  - Ngay khi có Wi-Fi và sau đó mỗi 30 s: PATCH last_seen = "now" để app biết Node S trực tuyến.
+ *    Giá trị "now" do PostgreSQL tự đổi thành giờ hiện tại của máy chủ -> không phụ thuộc NTP.
  *  Dùng 1 kết nối HTTPS giữ mở (setReuse) nên mỗi request chỉ ~100–300 ms.
  */
 void cloudControlTask(void*) {
@@ -369,17 +371,34 @@ void cloudControlTask(void*) {
             http.end();
         }
 
-        // 3. Báo Node S còn sống (cột last_seen, không bắt buộc)
-        if (heartbeatSupported && millis() - lastHeartbeat >= HEARTBEAT_MS) {
-            String now = isoNowUtc();
-            if (now.length() && http.begin(client, baseUrl)) {
+        // 3. Báo Node S còn sống: gửi ngay lần đầu có mạng, sau đó mỗi 30 s
+        if (heartbeatSupported && (lastHeartbeat == 0 || millis() - lastHeartbeat >= HEARTBEAT_MS)) {
+            if (http.begin(client, baseUrl)) {
                 lastHeartbeat = millis();
-                addSupabaseHeaders(http);
-                int code = http.PATCH("{\"last_seen\":\"" + now + "\"}");
+                if (lastHeartbeat == 0) lastHeartbeat = 1;
+                addSupabaseHeaders(http, true);
+                // "now": PostgreSQL tự điền giờ hiện tại của máy chủ (không cần đồng hồ NTP trên ESP32)
+                int code = http.PATCH("{\"last_seen\":\"now\"}");
+                String body = (code > 0) ? http.getString() : "";
                 http.end();
+                // Dự phòng: nếu máy chủ không nhận "now" thì gửi giờ NTP dạng ISO
+                String iso = isoNowUtc();
+                if (code == 400 && iso.length() && http.begin(client, baseUrl)) {
+                    addSupabaseHeaders(http, true);
+                    code = http.PATCH("{\"last_seen\":\"" + iso + "\"}");
+                    body = (code > 0) ? http.getString() : "";
+                    http.end();
+                }
                 if (code == 400) {
                     heartbeatSupported = false;
-                    Serial.println("[CLOUD] Bảng device_states chưa có cột last_seen -> bỏ qua heartbeat.");
+                    Serial.println("[CLOUD] Bảng device_states chưa có cột last_seen -> chạy file setup_v4.sql.");
+                } else if (code >= 200 && code < 300 && body.startsWith("[]")) {
+                    // Supabase trả 200 nhưng không sửa dòng nào: thiếu dòng id=1 hoặc thiếu quyền UPDATE (RLS)
+                    Serial.println("[CLOUD] Ghi last_seen KHÔNG có tác dụng: thiếu dòng id=1 hoặc quyền UPDATE -> chạy setup_v4.sql.");
+                } else if (code >= 200 && code < 300) {
+                    Serial.println("[CLOUD] Heartbeat OK (last_seen).");
+                } else if (code < 0) {
+                    client.stop();
                 }
             }
         }
@@ -453,6 +472,7 @@ class PhoneCommandCallbacks : public NimBLECharacteristicCallbacks {
         if (cmd == "STATUS") {                          // Trả lời ngay từ bộ nhớ
             notifyPhone("STATE:" + ledStateString());
             notifyPhone("SYNC:" + String(logSync.pending()));
+            notifyPhone(String("WIFI:") + (WiFi.status() == WL_CONNECTED ? "1" : "0"));
             return;
         }
         if (!isValidLedCommand(cmd)) { notifyPhone("ERR:" + cmd); return; }
@@ -534,6 +554,14 @@ void loop() {
     if (phoneStateDirty) {
         phoneStateDirty = false;
         notifyPhone("STATE:" + ledStateString());
+    }
+
+    // Wi-Fi của Node S đổi trạng thái -> báo điện thoại (app hiện "Node S qua Internet")
+    static int lastWifi = -1;
+    int wifiNow = WiFi.status() == WL_CONNECTED ? 1 : 0;
+    if (wifiNow != lastWifi) {
+        lastWifi = wifiNow;
+        notifyPhone("WIFI:" + String(wifiNow));
     }
 
     // Báo số log còn chờ đẩy lên Supabase (chỉ khi thay đổi, tối đa 5 s/lần)
