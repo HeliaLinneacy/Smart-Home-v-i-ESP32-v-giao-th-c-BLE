@@ -1,302 +1,276 @@
 /*
  * ============================================================================
- *  NODE A - NÚT ĐIỀU KHIỂN 4 ĐÈN LED                          (phiên bản v3)
- *  Board   : ESP32-S3-WROOM-1
- *  Thư viện: NimBLE-Arduino 2.x, Preferences (có sẵn trong gói esp32)
+ *  NODE A - ĐIỀU KHIỂN 4 ĐÈN LED QUA BLE                    (bản v4, dựa trên v2)
+ *  Board   : ESP32-S3-WROOM-1 (N16R8)      Thư viện: NimBLE-Arduino 2.x
  * ----------------------------------------------------------------------------
- *  Chức năng:
- *   1. BLE GATT Server "NODE_A": nhận lệnh qua characteristic CONTROL
- *        - Điện thoại kết nối trực tiếp gửi lệnh thuần   : "LED1_ON"
- *        - Node S chuyển tiếp lệnh kèm chữ ký HMAC       : "LED1_ON|a1b2c3d4"
- *   2. Bật/tắt LED, phản hồi qua Notify: "OK:<lệnh>" rồi "STATE:<4 bit>"
- *   3. Quảng bá (advertising) cho Node S nghe:
- *        - "LOG:<id>:<lệnh>|<hmac>" : nhật ký mỗi lần thực thi lệnh
- *        - "ST:<4 bit>|<hmac>"      : trạng thái hiện tại của 4 LED
- *   4. Lưu trạng thái LED và bộ đếm log vào bộ nhớ NVS (flash) để khi mất
- *      điện, bật lại vẫn giữ nguyên trạng thái đèn.
+ *  Nhận lệnh qua 1 characteristic (GHI / GHI KHÔNG PHẢN HỒI / NOTIFY):
+ *    - Điện thoại nối trực tiếp: "LED1_ON", "ALL_OFF", "STATUS"... (không ký)
+ *    - Node S (nối thường trực): "LED1_ON|<hmac>"  (có ký HMAC-SHA256 8 ký tự)
+ *  Sau mỗi lệnh, Node A NOTIFY cho mọi thiết bị đang nối (điện thoại + Node S):
+ *    "OK:<lệnh>" rồi "STATE:<4 bit>"  (vd STATE:1010 = đèn 1, 3 bật)
+ *  Lệnh từ điện thoại nối trực tiếp còn được phát quảng bá "LOG:<id>:<lệnh>|<hmac>"
+ *  để Node S ghi nhật ký lên Supabase (kể cả khi Node S chưa nối tới Node A).
  *
- *  Lệnh hợp lệ: LED1_ON..LED4_ON, LED1_OFF..LED4_OFF, ALL_ON, ALL_OFF, STATUS
+ *  Tối ưu so với v2:
+ *   - Thực thi lệnh ngay khi nhận (task chờ hàng đợi, không delay cố định).
+ *   - Bấm liên tục không bị chờ: ghi không phản hồi + khoảng kết nối 7,5–15 ms.
+ *   - Nhớ trạng thái đèn trong flash (NVS): mất điện bật lại vẫn đúng.
+ *   - Cho phép 2 kết nối cùng lúc (điện thoại + Node S).
  * ============================================================================
  */
-
 #include <Arduino.h>
 #include <NimBLEDevice.h>
-#include <Preferences.h>          // Lưu dữ liệu vào NVS (flash), không mất khi tắt nguồn
-#include "mbedtls/md.h"           // Thư viện mã hóa có sẵn, dùng để tính HMAC-SHA256
+#include <Preferences.h>
+#include "mbedtls/md.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
-// ============================== CẤU HÌNH ===================================
-static const uint8_t LED_PINS[]     = {13, 12, 11, 3};   // Chân GPIO của LED1..LED4
-static const uint8_t LED_COUNT      = sizeof(LED_PINS) / sizeof(LED_PINS[0]);
-static const uint8_t PIN_STATUS_LED = 2;                 // LED báo Node A đã sẵn sàng
+// ---------------------------------------------------------------- cấu hình chân
+const uint8_t LED_PINS[4] = {13, 12, 11, 3};    // Đèn 1..4 (giữ nguyên chân của bản v2)
+#define PIN_STATUS_LED 2                         // Đèn báo nguồn / có lệnh
 
-static const char* DEVICE_NAME = "NODE_A";               // Tên BLE, Node S và app tìm theo tên này
-static const char* SECRET_KEY  = "DOI_KHOA_BI_MAT_NAY";   // Khóa HMAC dùng chung 3 node
+const char* SECRET_KEY = "DOI_KHOA_BI_MAT_NAY";   // Khoá HMAC dùng chung với Node S, Node B
 
-#define SERVICE_UUID_A        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"   // Service điều khiển
-#define CHAR_CONTROL_UUID_A   "beb5483e-36e1-4688-b7f5-ea07361b26a8"   // Characteristic nhận lệnh
+#define SERVICE_UUID_A      "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHAR_CONTROL_UUID_A "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 
-static const uint32_t LOG_ADV_MIN_GAP_MS = 400;    // Mỗi gói LOG phát cách nhau tối thiểu 400 ms
-static const uint32_t LOG_HOLD_MS        = 2000;   // Giữ gói LOG 2 s rồi mới chuyển sang gói ST
-static const uint8_t  QUEUE_LENGTH       = 20;     // Số lệnh/log tối đa chờ trong hàng đợi
+// ---------------------------------------------------------------- biến toàn cục
+NimBLECharacteristic* pControlChar = nullptr;
+Preferences prefs;                 // Bộ nhớ NVS lưu trạng thái đèn + số thứ tự log
+bool ledOn[4] = {false, false, false, false};
+uint32_t logCounter = 0;
 
-// ============================== KIỂU DỮ LIỆU ===============================
-struct CommandItem {              // Một lệnh nhận được từ BLE
-    char cmd[24];                 // Nội dung lệnh, ví dụ "LED1_ON"
-    bool fromGateway;             // true: Node S gửi, false: điện thoại gửi trực tiếp
+struct CommandItem {               // Một lệnh trong hàng đợi
+    char cmd[24];
+    bool fromNodeS;                // true = lệnh đã ký từ Node S, false = điện thoại nối trực tiếp
 };
+struct LogItem { char payload[31]; };   // Gói LOG chờ phát quảng bá (≤ 31 byte)
 
-struct LogItem {                  // Một gói log chờ quảng bá
-    char payload[30];             // "LOG:<id>:<lệnh>|<hmac8>" (tối đa 26 byte)
-};
+QueueHandle_t cmdQueue;
+QueueHandle_t logQueue;
 
-// ============================== BIẾN TOÀN CỤC ==============================
-static NimBLECharacteristic* pControlChar = nullptr;   // Characteristic CONTROL
-static QueueHandle_t cmdQueue = nullptr;   // Hàng đợi lệnh: callback BLE -> loop()
-static QueueHandle_t logQueue = nullptr;   // Hàng đợi log chờ quảng bá
-static Preferences   nvs;                  // Vùng nhớ NVS "node_a"
-
-static bool     ledOn[4]      = {false, false, false, false};   // Trạng thái hiện tại của 4 LED
-static uint32_t logCounter    = 0;    // Mã log tăng dần (lưu NVS nên không bị lặp sau khi reset)
-static uint32_t lastLogAdvMs  = 0;    // Thời điểm đưa gói LOG gần nhất lên quảng bá
-static String   currentAdv;           // Nội dung Manufacturer Data đang quảng bá
-
-// ============================== HMAC =======================================
-// Tính HMAC-SHA256 của message bằng SECRET_KEY, lấy 4 byte đầu đổi ra 8 ký tự hex.
-// Dùng để ký gói gửi đi và kiểm tra gói nhận được có đúng từ node trong hệ thống.
-String computeShortHMAC(const String& message) {
-    uint8_t hmac[32];
+// ---------------------------------------------------------------- HMAC
+// Tính HMAC-SHA256 của message rồi lấy 4 byte đầu (8 ký tự hex) làm chữ ký ngắn
+String computeShortHMAC(const String& message, const char* key) {
+    byte hmacResult[32];
     mbedtls_md_context_t ctx;
     mbedtls_md_init(&ctx);
-    mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);   // 1 = chế độ HMAC
-    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)SECRET_KEY, strlen(SECRET_KEY));
+    mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)key, strlen(key));
     mbedtls_md_hmac_update(&ctx, (const unsigned char*)message.c_str(), message.length());
-    mbedtls_md_hmac_finish(&ctx, hmac);
+    mbedtls_md_hmac_finish(&ctx, hmacResult);
     mbedtls_md_free(&ctx);
-
-    char hex[9];
-    for (int i = 0; i < 4; i++) sprintf(hex + i * 2, "%02x", hmac[i]);   // 4 byte -> 8 ký tự
-    hex[8] = '\0';
-    return String(hex);
+    char hexStr[9];
+    for (int i = 0; i < 4; i++) sprintf(hexStr + (i * 2), "%02x", hmacResult[i]);
+    hexStr[8] = '\0';
+    return String(hexStr);
 }
 
-// Ghép thông điệp với chữ ký: "msg" -> "msg|a1b2c3d4"
-String signMessage(const String& msg) {
-    return msg + "|" + computeShortHMAC(msg);
-}
-
-// ============================== TRẠNG THÁI LED =============================
-// Trả về chuỗi 4 ký tự 0/1, ví dụ "1010" = LED1 bật, LED2 tắt, LED3 bật, LED4 tắt
+// ---------------------------------------------------------------- trạng thái đèn
+// Chuỗi 4 bit trạng thái, vd "1010"
 String stateBits() {
     String s;
-    for (uint8_t i = 0; i < LED_COUNT; i++) s += ledOn[i] ? '1' : '0';
+    for (int i = 0; i < 4; i++) s += ledOn[i] ? '1' : '0';
     return s;
 }
 
-// Ghi trạng thái ra chân GPIO và lưu vào NVS để giữ qua lần mất điện sau
-void applyAndSaveStates() {
-    for (uint8_t i = 0; i < LED_COUNT; i++) digitalWrite(LED_PINS[i], ledOn[i] ? HIGH : LOW);
-    nvs.putString("state", stateBits());
+// Bật/tắt 1 đèn (chỉ ghi chân, chưa lưu flash)
+void setLed(int i, bool on) {
+    ledOn[i] = on;
+    digitalWrite(LED_PINS[i], on ? HIGH : LOW);
 }
 
-// Đọc trạng thái LED và bộ đếm log đã lưu từ lần chạy trước
-void loadSavedStates() {
-    String saved = nvs.getString("state", "0000");
-    for (uint8_t i = 0; i < LED_COUNT && i < saved.length(); i++) ledOn[i] = (saved.charAt(i) == '1');
-    logCounter = nvs.getUInt("logId", 0);
+// Lưu trạng thái 4 đèn vào NVS (1 byte, mỗi bit 1 đèn)
+void saveState() {
+    uint8_t bits = 0;
+    for (int i = 0; i < 4; i++) if (ledOn[i]) bits |= (1 << i);
+    prefs.putUChar("state", bits);
 }
 
-// Phân tích và thực hiện lệnh LED. Trả về false nếu lệnh không hợp lệ.
-bool applyLedCommand(const String& cmd) {
-    if (cmd == "ALL_ON" || cmd == "ALL_OFF") {                  // Bật/tắt cả 4 LED
-        for (uint8_t i = 0; i < LED_COUNT; i++) ledOn[i] = (cmd == "ALL_ON");
-        applyAndSaveStates();
-        return true;
-    }
-    // Dạng "LEDn_ON" / "LEDn_OFF": ký tự thứ 4 là số LED, phần sau "_" là ON/OFF
-    if (cmd.startsWith("LED") && cmd.length() >= 7 && cmd.charAt(4) == '_') {
-        int    index  = cmd.charAt(3) - '1';                    // '1' -> 0, '4' -> 3
-        String action = cmd.substring(5);
-        if (index >= 0 && index < LED_COUNT && (action == "ON" || action == "OFF")) {
-            ledOn[index] = (action == "ON");
-            applyAndSaveStates();
-            return true;
-        }
-    }
-    return false;
-}
-
-// ============================== QUẢNG BÁ BLE ===============================
-// Cập nhật gói quảng bá. Gói chính chứa Flags + Manufacturer Data (LOG hoặc ST),
-// còn tên và UUID dịch vụ đặt ở Scan Response để không chiếm chỗ (giới hạn 31 byte).
-void setAdvertisingPayload(const String& payload) {
-    if (payload == currentAdv) return;             // Không đổi thì không cập nhật lại
-    currentAdv = payload;
-
-    NimBLEAdvertisementData advData;
-    advData.setFlags(0x06);                        // Chế độ quảng bá chung, chỉ BLE
-    advData.setManufacturerData(std::string(payload.c_str()));
-
-    NimBLEAdvertisementData scanRespData;
-    scanRespData.setName(DEVICE_NAME);
-    scanRespData.addServiceUUID(NimBLEUUID(SERVICE_UUID_A));
-
-    NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
-    pAdvertising->setAdvertisementData(advData);
-    pAdvertising->setScanResponseData(scanRespData);
-    if (!pAdvertising->isAdvertising()) pAdvertising->start();
-}
-
-// Tạo gói LOG có chữ ký, tăng và lưu bộ đếm, rồi đưa vào hàng đợi quảng bá
-void enqueueLog(const String& cmd) {
-    logCounter++;
-    nvs.putUInt("logId", logCounter);
-    String packet = signMessage("LOG:" + String(logCounter) + ":" + cmd);
-
-    LogItem item;
-    strncpy(item.payload, packet.c_str(), sizeof(item.payload) - 1);
-    item.payload[sizeof(item.payload) - 1] = '\0';
-    xQueueSend(logQueue, &item, 0);
-}
-
-// ============================== XỬ LÝ LỆNH =================================
-// Gửi Notify tới thiết bị đang kết nối (điện thoại / Node S)
-void notifyText(const String& text) {
-    pControlChar->setValue(text.c_str());
+// Gửi NOTIFY một dòng tới mọi thiết bị đang đăng ký (điện thoại, Node S)
+void notifyAll(const String& text) {
+    if (!pControlChar) return;
+    pControlChar->setValue((const uint8_t*)text.c_str(), text.length());
     pControlChar->notify();
 }
 
-// Thực thi một lệnh lấy từ hàng đợi
-void executeCommand(const CommandItem& item) {
-    String cmd(item.cmd);
+// ---------------------------------------------------------------- quảng bá
+// Cập nhật gói quảng bá: Manufacturer Data mang gói LOG (nếu có); tên + UUID ở gói Scan Response
+void updateAdvertising(const String& manufacturerPayload) {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    NimBLEAdvertisementData advData;
+    advData.setFlags(0x06);
+    if (manufacturerPayload.length() > 0) advData.setManufacturerData(std::string(manufacturerPayload.c_str()));
 
-    if (cmd == "STATUS") {                         // Điện thoại hỏi trạng thái 4 LED
-        notifyText("STATE:" + stateBits());
-        return;
-    }
-    if (!applyLedCommand(cmd)) {
-        Serial.println("[NODE A] Lệnh không hợp lệ: " + cmd);
-        notifyText("ERR:" + cmd);
-        return;
-    }
+    NimBLEAdvertisementData scanResp;
+    scanResp.setName("NODE_A");
+    scanResp.addServiceUUID(NimBLEUUID(SERVICE_UUID_A));
 
-    Serial.printf("[NODE A] Đã thực thi %s (nguồn: %s) -> %s\n",
-                  cmd.c_str(), item.fromGateway ? "NODE S" : "ĐIỆN THOẠI", stateBits().c_str());
-    notifyText("OK:" + cmd);                       // Xác nhận lệnh đã chạy
-    notifyText("STATE:" + stateBits());            // Gửi luôn trạng thái mới để app cập nhật
-    enqueueLog(cmd);                               // Ghi nhật ký cho Node S
+    adv->setAdvertisementData(advData);
+    adv->setScanResponseData(scanResp);
+    if (!adv->isAdvertising()) adv->start();
 }
 
-// ============================== CALLBACK BLE ===============================
-class ServerCallbacks : public NimBLEServerCallbacks {
-    // Có thiết bị kết nối: đặt khoảng kết nối 15-30 ms, timeout 6 s để lệnh đi nhanh
-    void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
-        Serial.println("[NODE A] Có thiết bị kết nối.");
-        pServer->updateConnParams(connInfo.getConnHandle(), 12, 24, 0, 600);
-        NimBLEDevice::startAdvertising();          // Vẫn quảng bá để Node S nhận LOG/ST
+// Đưa một gói LOG (có ký) vào hàng đợi phát quảng bá
+void enqueueLog(const String& cmd) {
+    logCounter++;
+    prefs.putULong("logId", logCounter);       // Nhớ số thứ tự để Node S không coi là log trùng sau khi khởi động lại
+    String msg = "LOG:" + String(logCounter) + ":" + cmd;
+    String packet = msg + "|" + computeShortHMAC(msg, SECRET_KEY);
+    LogItem item;
+    strncpy(item.payload, packet.c_str(), sizeof(item.payload) - 1);
+    item.payload[sizeof(item.payload) - 1] = '\0';
+    if (xQueueSend(logQueue, &item, 0) != pdTRUE) {
+        // Hàng đợi đầy (bấm quá nhanh): bỏ gói cũ nhất để giữ gói mới
+        LogItem old;
+        xQueueReceive(logQueue, &old, 0);
+        xQueueSend(logQueue, &item, 0);
     }
-    // Mất kết nối: quảng bá lại để điện thoại kết nối lại được
-    void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
-        Serial.printf("[NODE A] Ngắt kết nối (mã %d).\n", reason);
+}
+
+// ---------------------------------------------------------------- thực thi lệnh
+void executeCommand(const CommandItem& item) {
+    String cmd = String(item.cmd);
+
+    if (cmd == "STATUS") {                     // Hỏi trạng thái: chỉ trả lời, không đổi đèn
+        notifyAll("STATE:" + stateBits());
+        return;
+    }
+
+    bool valid = true;
+    if (cmd == "ALL_ON" || cmd == "ALL_OFF") {
+        for (int i = 0; i < 4; i++) setLed(i, cmd == "ALL_ON");
+    } else if (cmd.length() >= 7 && cmd.startsWith("LED") && cmd[3] >= '1' && cmd[3] <= '4' &&
+               (cmd.endsWith("_ON") || cmd.endsWith("_OFF"))) {
+        setLed(cmd[3] - '1', cmd.endsWith("_ON"));      // "LED3_ON" -> đèn số 3 bật
+    } else {
+        valid = false;
+    }
+
+    if (!valid) {
+        Serial.println("[NODE A] Lệnh không hợp lệ: " + cmd);
+        notifyAll("ERR:" + cmd);
+        return;
+    }
+
+    digitalWrite(PIN_STATUS_LED, !digitalRead(PIN_STATUS_LED));   // Nháy đèn báo có lệnh
+    Serial.printf("[NODE A] %s (từ %s) -> %s\n", cmd.c_str(), item.fromNodeS ? "Node S" : "điện thoại", stateBits().c_str());
+
+    notifyAll("OK:" + cmd);                    // Báo lệnh đã chạy
+    notifyAll("STATE:" + stateBits());         // Báo trạng thái mới
+    saveState();
+
+    // Lệnh từ điện thoại nối trực tiếp -> phát LOG cho Node S ghi nhật ký
+    // (lệnh từ Node S thì Node S đã tự ghi, không cần phát lại)
+    if (!item.fromNodeS) enqueueLog(cmd);
+}
+
+// ---------------------------------------------------------------- callback BLE
+class ServerCallbacks : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
+        Serial.printf("[NODE A] Có thiết bị kết nối (%u kết nối)\n", server->getConnectedCount());
+        // Khoảng kết nối 7,5–15 ms (đơn vị 1,25 ms) -> lệnh tới gần như tức thì; timeout 4 s
+        server->updateConnParams(info.getConnHandle(), 6, 12, 0, 400);
+        NimBLEDevice::startAdvertising();      // Tiếp tục quảng bá để thiết bị thứ 2 nối được
+    }
+    void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
+        Serial.printf("[NODE A] Ngắt kết nối (mã %d)\n", reason);
         NimBLEDevice::startAdvertising();
     }
 };
 
-// Callback khi có dữ liệu ghi vào CONTROL. Chạy trong task NimBLE nên chỉ kiểm tra
-// gói rồi đẩy vào hàng đợi, không xử lý nặng ở đây để BLE không bị nghẽn.
 class ControlCallbacks : public NimBLECharacteristicCallbacks {
-    void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
-        std::string raw = pChar->getValue();
-        String packet = String(raw.c_str());
-        packet.trim();                             // Bỏ \r\n do app gửi kèm
-        if (packet.length() == 0) return;
+    // Chỉ tách lệnh và đưa vào hàng đợi -> callback BLE trả về ngay
+    void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
+        std::string val = chr->getValue();
+        if (val.empty()) return;
+        String packet = String(val.c_str());
+        packet.trim();
 
         CommandItem item;
-        item.fromGateway = false;
-
         int sep = packet.indexOf('|');
-        if (sep >= 0) {                            // Có dấu "|" => lệnh từ Node S, phải đúng HMAC
-            String cmd = packet.substring(0, sep);
-            if (!packet.substring(sep + 1).equalsIgnoreCase(computeShortHMAC(cmd))) {
-                Serial.println("[NODE A] Sai chữ ký HMAC, bỏ qua: " + packet);
+        String cmd;
+        if (sep != -1) {                       // Gói có ký từ Node S: kiểm tra chữ ký
+            cmd = packet.substring(0, sep);
+            String sig = packet.substring(sep + 1);
+            if (!sig.equalsIgnoreCase(computeShortHMAC(cmd, SECRET_KEY))) {
+                Serial.println("[NODE A] Sai chữ ký, bỏ lệnh!");
                 return;
             }
-            packet = cmd;
-            item.fromGateway = true;
+            item.fromNodeS = true;
+        } else {                               // Điện thoại nối trực tiếp
+            cmd = packet;
+            item.fromNodeS = false;
         }
-
-        packet.toUpperCase();                      // Chấp nhận cả chữ thường: "led1_on"
-        strncpy(item.cmd, packet.c_str(), sizeof(item.cmd) - 1);
+        cmd.toUpperCase();
+        strncpy(item.cmd, cmd.c_str(), sizeof(item.cmd) - 1);
         item.cmd[sizeof(item.cmd) - 1] = '\0';
         xQueueSend(cmdQueue, &item, 0);
     }
 };
 
-static ServerCallbacks  serverCallbacks;
+static ServerCallbacks serverCallbacks;
 static ControlCallbacks controlCallbacks;
 
-// ============================== KHỞI TẠO ===================================
-// Cấu hình chân LED là ngõ ra và khôi phục trạng thái đã lưu
-void setupGpio() {
-    for (uint8_t i = 0; i < LED_COUNT; i++) pinMode(LED_PINS[i], OUTPUT);
-    pinMode(PIN_STATUS_LED, OUTPUT);
-    applyAndSaveStates();
-}
-
-// Khởi tạo BLE: tạo Server, Service, Characteristic CONTROL và bắt đầu quảng bá
-void setupBle() {
-    NimBLEDevice::init(DEVICE_NAME);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);        // Công suất phát tối đa (+9 dBm)
-
-    NimBLEServer* pServer = NimBLEDevice::createServer();
-    pServer->setCallbacks(&serverCallbacks);
-
-    NimBLEService* pService = pServer->createService(SERVICE_UUID_A);
-    pControlChar = pService->createCharacteristic(
-        CHAR_CONTROL_UUID_A,
-        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
-        NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY
-    );
-    pControlChar->setCallbacks(&controlCallbacks);
-    pControlChar->setValue(("STATE:" + stateBits()).c_str());
-    pService->start();
-
-    setAdvertisingPayload(signMessage("ST:" + stateBits()));   // Quảng bá trạng thái ngay khi khởi động
-}
-
+// ---------------------------------------------------------------- setup / loop
 void setup() {
     Serial.begin(115200);
-    nvs.begin("node_a", false);                    // Mở vùng NVS (false = đọc/ghi)
-    loadSavedStates();
-    setupGpio();
-
-    cmdQueue = xQueueCreate(QUEUE_LENGTH, sizeof(CommandItem));
-    logQueue = xQueueCreate(QUEUE_LENGTH, sizeof(LogItem));
-
-    setupBle();
+    pinMode(PIN_STATUS_LED, OUTPUT);
     digitalWrite(PIN_STATUS_LED, HIGH);
-    Serial.printf("[NODE A] Sẵn sàng. Trạng thái LED: %s\n", stateBits().c_str());
-}
 
-// ============================== VÒNG LẶP ===================================
-void loop() {
-    // 1. Thực thi lần lượt các lệnh trong hàng đợi (đúng thứ tự nhận)
-    CommandItem cmd;
-    while (xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) executeCommand(cmd);
-
-    // 2. Quảng bá: ưu tiên gói LOG (cách nhau >= 400 ms); khi hết log và đã giữ
-    //    gói LOG cuối đủ 2 s thì chuyển sang gói ST (trạng thái 4 LED).
-    uint32_t now = millis();
-    if (now - lastLogAdvMs >= LOG_ADV_MIN_GAP_MS) {
-        LogItem log;
-        if (xQueueReceive(logQueue, &log, 0) == pdTRUE) {
-            lastLogAdvMs = now;
-            setAdvertisingPayload(String(log.payload));
-        } else if (now - lastLogAdvMs >= LOG_HOLD_MS) {
-            setAdvertisingPayload(signMessage("ST:" + stateBits()));
-        }
+    // Khôi phục trạng thái đèn và số thứ tự log từ NVS
+    prefs.begin("node_a", false);
+    uint8_t bits = prefs.getUChar("state", 0);
+    logCounter = prefs.getULong("logId", 0);
+    for (int i = 0; i < 4; i++) {
+        pinMode(LED_PINS[i], OUTPUT);
+        setLed(i, bits & (1 << i));
     }
 
-    delay(5);
+    cmdQueue = xQueueCreate(32, sizeof(CommandItem));
+    logQueue = xQueueCreate(16, sizeof(LogItem));
+
+    NimBLEDevice::init("NODE_A");
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setMTU(128);
+
+    NimBLEServer* server = NimBLEDevice::createServer();
+    server->setCallbacks(&serverCallbacks);
+    server->advertiseOnDisconnect(true);
+
+    NimBLEService* service = server->createService(SERVICE_UUID_A);
+    pControlChar = service->createCharacteristic(
+        CHAR_CONTROL_UUID_A,
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY);
+    pControlChar->setCallbacks(&controlCallbacks);
+    pControlChar->setValue("READY");
+    service->start();
+
+    updateAdvertising("");
+    Serial.printf("[NODE A] Sẵn sàng. Trạng thái đèn: %s\n", stateBits().c_str());
+}
+
+void loop() {
+    // 1. Chờ lệnh tối đa 20 ms: có lệnh là chạy ngay (không còn delay cố định như v2)
+    CommandItem item;
+    if (xQueueReceive(cmdQueue, &item, pdMS_TO_TICKS(20)) == pdTRUE) {
+        executeCommand(item);
+        while (xQueueReceive(cmdQueue, &item, 0) == pdTRUE) executeCommand(item);   // Xử lý hết lệnh dồn
+    }
+
+    // 2. Phát quảng bá gói LOG, mỗi gói giữ ít nhất 400 ms để Node S kịp quét thấy
+    static uint32_t lastLogAdv = 0;
+    static bool advHasLog = false;
+    uint32_t now = millis();
+    if (now - lastLogAdv >= 400) {
+        LogItem log;
+        if (xQueueReceive(logQueue, &log, 0) == pdTRUE) {
+            updateAdvertising(String(log.payload));
+            lastLogAdv = now;
+            advHasLog = true;
+        } else if (advHasLog && now - lastLogAdv >= 3000) {
+            updateAdvertising("");             // Hết log thì quay về gói quảng bá trống
+            advHasLog = false;
+        }
+    }
 }
