@@ -67,7 +67,7 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
   val status by vm.connectionStatus.collectAsStateWithLifecycle()
   val connectedName by vm.connectedName.collectAsStateWithLifecycle()
   val channel by vm.channel.collectAsStateWithLifecycle()
-  val blynk by vm.blynkStatus.collectAsStateWithLifecycle()
+  val cloudSt by vm.cloudStatus.collectAsStateWithLifecycle()
   val reconnecting by vm.reconnecting.collectAsStateWithLifecycle()
   val leds by vm.leds.collectAsStateWithLifecycle()
   val alerts by vm.motionAlerts.collectAsStateWithLifecycle()
@@ -101,7 +101,7 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
     // ---- Thẻ kết nối
     ConnectionCard(
       status = status, name = connectedName, channel = channel,
-      blynkOnline = blynk.deviceOnline, blynkReachable = blynk.reachable,
+      nodeSOnline = cloudSt.deviceOnline, cloudReachable = cloudSt.reachable,
       reconnecting = reconnecting, onConnect = onOpenConnect, onDisconnect = vm::disconnect
     )
 
@@ -145,8 +145,11 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
     SectionCard(title = "Đồng bộ dữ liệu", icon = Icons.Filled.CloudSync) {
       InfoRow("Internet điện thoại", if (isOnline) "Đang có mạng" else "Mất mạng",
         if (isOnline) StatusOnline else StatusOffline)
-      InfoRow("Node S trên Blynk", if (blynk.deviceOnline) "Trực tuyến" else "Ngoại tuyến",
-        if (blynk.deviceOnline) StatusOnline else StatusOffline)
+      InfoRow("Node S qua Internet", when (cloudSt.deviceOnline) {
+        true -> "Trực tuyến"; false -> "Ngoại tuyến"; null -> "Chưa rõ"
+      }, when (cloudSt.deviceOnline) {
+        true -> StatusOnline; false -> StatusOffline; null -> MaterialTheme.colorScheme.onSurfaceVariant
+      })
       InfoRow("Log Node S chờ đẩy lên CSDL", when (val p = pending) {
         null -> "chưa rõ (cần nối BLE với Node S)"
         0 -> "0 – đã đồng bộ hết"
@@ -186,8 +189,8 @@ private fun ConnectionCard(
   status: ConnectionStatus,
   name: String?,
   channel: ControlChannel,
-  blynkOnline: Boolean,
-  blynkReachable: Boolean,
+  nodeSOnline: Boolean?,
+  cloudReachable: Boolean,
   reconnecting: Boolean,
   onConnect: () -> Unit,
   onDisconnect: () -> Unit
@@ -219,13 +222,14 @@ private fun ConnectionCard(
     InfoRow("Kênh điều khiển", channel.label,
       when (channel) {
         ControlChannel.BLE -> StatusOnline
-        ControlChannel.BLYNK -> MaterialTheme.colorScheme.primary
+        ControlChannel.CLOUD -> MaterialTheme.colorScheme.primary
         ControlChannel.NONE -> StatusOffline
       })
-    InfoRow("Blynk Cloud", when {
-      !blynkReachable -> "Không truy cập được"
-      blynkOnline -> "Node S trực tuyến"
-      else -> "Node S ngoại tuyến"
+    InfoRow("Supabase (Wi-Fi)", when {
+      !cloudReachable -> "Không truy cập được"
+      nodeSOnline == true -> "Node S trực tuyến"
+      nodeSOnline == false -> "Node S ngoại tuyến"
+      else -> "Đã kết nối"
     })
     Spacer(Modifier.height(10.dp))
     if (connected) {
@@ -249,7 +253,7 @@ private fun LedTile(led: LedUi, enabled: Boolean, modifier: Modifier = Modifier,
   )
   Card(
     onClick = onClick,
-    enabled = enabled && !led.isPending,
+    enabled = enabled,                        // Không khoá ô khi đang chờ: bấm liên tục được
     modifier = modifier.height(116.dp),
     shape = RoundedCornerShape(18.dp),
     colors = CardDefaults.cardColors(containerColor = bg, disabledContainerColor = bg),

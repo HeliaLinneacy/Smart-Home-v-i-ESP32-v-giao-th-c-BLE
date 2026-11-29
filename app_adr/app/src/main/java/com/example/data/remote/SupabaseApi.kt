@@ -64,17 +64,8 @@ class SupabaseApi {
   }
 
   /**
-   * Đổi chuỗi thời gian của PostgreSQL ("2026-11-29T00:42:10.123+00:00") sang epoch ms.
-   * Supabase trả về giờ UTC nên chỉ cần lấy 19 ký tự đầu và đọc theo múi giờ UTC.
+   * Đổi chuỗi thời gian của PostgreSQL sang epoch ms, CÓ XÉT MÚI GIỜ
+   * ("...+00:00" hoặc "...+07:00" nếu CSDL đặt timezone Asia/Ho_Chi_Minh).
    */
-  private fun parseTime(value: String): Long? {
-    if (value.length < 19) return null
-    return try {
-      val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
-      fmt.timeZone = TimeZone.getTimeZone("UTC")
-      fmt.parse(value.substring(0, 19).replace(' ', 'T'))?.time
-    } catch (_: Exception) {
-      null
-    }
-  }
+  private fun parseTime(value: String): Long? = IsoTime.parse(value).takeIf { it > 0L }
 }

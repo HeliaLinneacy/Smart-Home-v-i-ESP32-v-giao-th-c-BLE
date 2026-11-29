@@ -61,7 +61,8 @@ data class DiscoveredDevice(
   val isBonded: Boolean = false,
   val deviceType: DeviceType = DeviceType.BLE,
   val isEsp32: Boolean = false,
-  val lastSeen: Long = System.currentTimeMillis()
+  val lastSeen: Long = System.currentTimeMillis(),
+  val connectable: Boolean = true        // Thiết bị có nhận kết nối không (gói quảng bá loại connectable)
 )
 
 data class BlePacket(
@@ -158,7 +159,7 @@ class BleManager(private val context: Context) {
   private val _isSimulatorMode = MutableStateFlow(false)
   val isSimulatorMode: StateFlow<Boolean> = _isSimulatorMode.asStateFlow()
 
-  private val writeQueue: Queue<ByteArray> = LinkedList()
+  private val writeQueue = LinkedList<ByteArray>()        // Hàng đợi gói chờ ghi BLE
   private var isWriting = false
   private val scope = CoroutineScope(Dispatchers.IO)
   private var simulatorJob: Job? = null
@@ -432,7 +433,8 @@ class BleManager(private val context: Context) {
             device = dev,
             isBonded = isBonded,
             deviceType = dType,
-            isEsp32 = isEsp
+            isEsp32 = isEsp,
+            connectable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) res.isConnectable else true
           )
         )
       }
@@ -471,17 +473,15 @@ class BleManager(private val context: Context) {
         rssi = device.rssi,
         isBonded = existing.isBonded || device.isBonded,
         isEsp32 = existing.isEsp32 || device.isEsp32,
-        device = existing.device ?: device.device
+        device = existing.device ?: device.device,
+        connectable = existing.connectable || device.connectable
       )
     } else {
       current.add(device)
     }
-    // Sắp xếp: Thiết bị ghép đôi & ESP32 lên đầu, theo cường độ sóng RSSI
-    _discoveredDevices.value = current.sortedWith(
-      compareByDescending<DiscoveredDevice> { it.isBonded }
-        .thenByDescending { it.isEsp32 }
-        .thenByDescending { it.rssi }
-    )
+    // KHÔNG sắp xếp lại theo RSSI (thiết bị nhảy chỗ liên tục rất khó bấm):
+    // giữ thứ tự tìm thấy, ViewModel xếp nhóm Node S / Node A một lần
+    _discoveredDevices.value = current
   }
 
   fun setSimulatorMode(enabled: Boolean) {
@@ -791,6 +791,16 @@ class BleManager(private val context: Context) {
     }
   }
 
+  // Số thứ tự lần ghi hiện tại (dùng cho bộ hẹn giờ chống kẹt) và số lần thử lại khi GATT bận
+  private var writeSeq = 0
+  private var writeRetries = 0
+
+  /**
+   * Ghi gói tiếp theo trong hàng đợi.
+   * Sửa lỗi kẹt hàng đợi: nếu Android từ chối (GATT đang bận, vd đang đọc RSSI) thì thử lại
+   * sau 20 ms; nếu quá 600 ms không có callback onCharacteristicWrite thì bỏ qua gói đó
+   * để các lệnh sau vẫn đi được (bấm liên tục không bị "đứng").
+   */
   @SuppressLint("MissingPermission")
   private fun processNextWrite() {
     synchronized(writeQueue) {
@@ -800,11 +810,10 @@ class BleManager(private val context: Context) {
       }
       isWriting = true
 
-      val gatt = bluetoothGatt ?: run {
-        isWriting = false
-        return
-      }
-      val charac = writeCharacteristic ?: run {
+      val gatt = bluetoothGatt
+      val charac = writeCharacteristic
+      if (gatt == null || charac == null) {
+        writeQueue.clear()
         isWriting = false
         return
       }
@@ -815,16 +824,40 @@ class BleManager(private val context: Context) {
         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
       }
 
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        gatt.writeCharacteristic(charac, data, writeType)
-      } else {
-        @Suppress("DEPRECATION")
-        charac.value = data
-        @Suppress("DEPRECATION")
-        charac.writeType = writeType
-        @Suppress("DEPRECATION")
-        gatt.writeCharacteristic(charac)
+      val accepted = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          gatt.writeCharacteristic(charac, data, writeType) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+        } else {
+          @Suppress("DEPRECATION")
+          charac.value = data
+          @Suppress("DEPRECATION")
+          charac.writeType = writeType
+          @Suppress("DEPRECATION")
+          gatt.writeCharacteristic(charac)
+        }
+      } catch (_: SecurityException) {
+        false
       }
+
+      if (!accepted) {
+        // GATT bận: đưa gói về đầu hàng đợi, thử lại sau 20 ms (tối đa ~25 lần)
+        if (writeRetries++ < 25) writeQueue.addFirst(data) else writeRetries = 0
+        isWriting = false
+        mainHandler.postDelayed({ synchronized(writeQueue) { if (!isWriting) processNextWrite() } }, 20)
+        return
+      }
+      writeRetries = 0
+
+      // Hẹn giờ chống kẹt: không có callback trong 600 ms thì chuyển sang gói tiếp theo
+      val seq = ++writeSeq
+      mainHandler.postDelayed({
+        synchronized(writeQueue) {
+          if (isWriting && writeSeq == seq) {
+            isWriting = false
+            processNextWrite()
+          }
+        }
+      }, 600)
     }
   }
 
@@ -924,7 +957,11 @@ class BleManager(private val context: Context) {
     }
 
     override fun onCharacteristicWrite(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?, status: Int) {
-      processNextWrite()
+      synchronized(writeQueue) {
+        writeSeq++                 // Huỷ hẹn giờ chống kẹt của gói vừa ghi xong
+        isWriting = false
+        processNextWrite()
+      }
     }
 
     // Android 13+

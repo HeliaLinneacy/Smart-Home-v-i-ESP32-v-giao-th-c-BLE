@@ -17,8 +17,8 @@ import com.example.data.remote.SupabaseApi
 import com.example.proximity.ProximityDetector
 import com.example.proximity.Zone
 import com.example.security.BioAction
-import com.example.wifi.BlynkManager
-import com.example.wifi.BlynkStatus
+import com.example.wifi.CloudControl
+import com.example.wifi.CloudStatus
 import com.example.wifi.ControlChannel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -68,7 +68,7 @@ data class SyncUi(
 )
 
 /**
- * ViewModel duy nhất của app: giữ trạng thái, nhận dữ liệu BLE, gọi Blynk/Supabase.
+ * ViewModel duy nhất của app: giữ trạng thái, nhận dữ liệu BLE, gọi Supabase (nhật ký + điều khiển qua Internet).
  * Giao diện chỉ đọc StateFlow và gọi các hàm public bên dưới.
  */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -80,7 +80,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private val network = NetworkMonitor(application)
   private val notifier = MotionNotifier(application)
   private val supabase = SupabaseApi()
-  private val blynk = BlynkManager()
+  private val cloud = CloudControl()          // Điều khiển qua Internet (bảng device_states)
   val bleManager = BleManager(application)
 
   // ---------------------------------------------------------------- trạng thái chung
@@ -89,27 +89,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   val connectionStatus: StateFlow<ConnectionStatus> = bleManager.connectionStatus
   val connectedName: StateFlow<String?> = bleManager.connectedDeviceName
 
-  /** Danh sách thiết bị quét được: Node S, Node A lên đầu; bỏ thiết bị không phải ESP32. */
+  /**
+   * Thứ tự CỐ ĐỊNH của thiết bị trong danh sách: gán 1 lần khi thấy thiết bị lần đầu
+   * (Node S trước, rồi Node A, rồi ESP32 khác; cùng loại thì theo thứ tự tìm thấy).
+   * RSSI thay đổi KHÔNG làm thiết bị nhảy vị trí -> dễ bấm.
+   */
+  private val deviceOrder = mutableMapOf<String, Long>()
+  private var deviceSeq = 0L
+  private fun orderOf(d: DiscoveredDevice): Long = deviceOrder.getOrPut(d.address.uppercase()) {
+    val group = when {
+      d.name.contains("NODE_S", true) -> 0L
+      d.name.contains("NODE_A", true) -> 1L
+      else -> 2L
+    }
+    group * 1_000_000L + deviceSeq++
+  }
+
+  /** Chỉ những thiết bị KẾT NỐI ĐƯỢC của đề tài (Node S, Node A, ESP32); bỏ Node B (chỉ phát quảng bá). */
   val devices: StateFlow<List<DiscoveredDevice>> = bleManager.discoveredDevices
     .map { list ->
-      list.filter { it.isEsp32 || isProjectNode(it.name) }
-        .sortedWith(compareByDescending<DiscoveredDevice> { isProjectNode(it.name) }.thenByDescending { it.rssi })
+      list.filter { it.connectable && (it.isEsp32 || isProjectNode(it.name)) && !it.name.contains("NODE_B", true) }
+        .sortedBy { orderOf(it) }
     }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   /** Toàn bộ thiết bị BLE quét được (dùng khi bật "Hiện tất cả" – phòng khi ESP chưa có tên). */
   val allDevices: StateFlow<List<DiscoveredDevice>> = bleManager.discoveredDevices
-    .map { list -> list.sortedWith(compareByDescending<DiscoveredDevice> { isProjectNode(it.name) }.thenByDescending { it.rssi }) }
+    .map { list -> list.filter { it.connectable }.sortedBy { orderOf(it) } }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   private val _ledStates = MutableStateFlow<List<Boolean?>>(listOf(null, null, null, null))
-  private val _pending = MutableStateFlow<Set<Int>>(emptySet())
+  private val _pending = MutableStateFlow<Set<Int>>(emptySet())   // Đèn đang có lệnh chờ xác nhận (chỉ để hiện vòng xoay)
+  private val outstanding = IntArray(4)                             // Số lệnh chưa được xác nhận của từng đèn
+  private var ackTimeoutJob: Job? = null
+  private var lastCloudWrite = 0L
   val leds: StateFlow<List<LedUi>> = combine(_ledStates, _pending) { states, pending ->
     LED_GPIOS.mapIndexed { i, gpio -> LedUi(i + 1, gpio, states[i], (i + 1) in pending) }
   }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-  private val _blynkStatus = MutableStateFlow(BlynkStatus())
-  val blynkStatus: StateFlow<BlynkStatus> = _blynkStatus.asStateFlow()
+  private val _cloudStatus = MutableStateFlow(CloudStatus())
+  val cloudStatus: StateFlow<CloudStatus> = _cloudStatus.asStateFlow()
 
   private val _nodeSPending = MutableStateFlow<Int?>(null)   // Số log Node S chưa đẩy được lên CSDL
   val nodeSPending: StateFlow<Int?> = _nodeSPending.asStateFlow()
@@ -117,11 +136,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private val _reconnecting = MutableStateFlow(false)
   val reconnecting: StateFlow<Boolean> = _reconnecting.asStateFlow()
 
-  /** Kênh điều khiển đang dùng: ưu tiên BLE, không có BLE thì dùng Blynk. */
-  val channel: StateFlow<ControlChannel> = combine(connectionStatus, _blynkStatus, settings) { st, bs, s ->
+  /** Kênh điều khiển đang dùng: ưu tiên BLE, không có BLE thì qua Internet (Supabase). */
+  val channel: StateFlow<ControlChannel> = combine(connectionStatus, _cloudStatus, settings) { st, cs, s ->
     when {
       st == ConnectionStatus.CONNECTED -> ControlChannel.BLE
-      s.blynkToken.isNotBlank() && bs.reachable -> ControlChannel.BLYNK
+      s.supabaseUrl.isNotBlank() && cs.reachable -> ControlChannel.CLOUD
       else -> ControlChannel.NONE
     }
   }.stateIn(viewModelScope, SharingStarted.Eagerly, ControlChannel.NONE)
@@ -180,11 +199,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         previous = now
       }
     }
-    // 3. Hỏi Blynk mỗi 4 s: Node S có online không, trạng thái V1..V4 (khi không dùng BLE)
+    // 3. Đọc bảng device_states mỗi 3 s: Node S có trực tuyến không, trạng thái đèn (khi không dùng BLE)
     viewModelScope.launch {
       while (isActive) {
-        pollBlynk()
-        delay(4000)
+        pollCloud()
+        delay(3000)
       }
     }
     // 4. Có Internet trở lại thì đồng bộ nhật ký ngay
@@ -286,6 +305,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   /** Bị rớt kết nối ngoài ý muốn: thử kết nối lại tối đa 6 lần, mỗi lần cách 10 s. */
   private fun onDisconnected() {
+    outstanding.fill(0)
     _pending.value = emptySet()
     val s = settings.value
     if (userDisconnected || !s.autoReconnect || s.lastDeviceAddress.isBlank()) return
@@ -316,16 +336,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       line.startsWith("STATE:") -> {
         val bits = line.removePrefix("STATE:")
         _ledStates.value = _ledStates.value.mapIndexed { i, old ->
-          when (bits.getOrNull(i)) { '1' -> true; '0' -> false; else -> old }
+          // Đèn còn lệnh mới hơn đang chờ (bấm liên tục) -> giữ trạng thái đang hiển thị, tránh nháy qua lại
+          if (outstanding[i] > 0) old
+          else when (bits.getOrNull(i)) { '1' -> true; '0' -> false; else -> old }
         }
-        _pending.value = emptySet()
       }
       line.startsWith("OK:") -> applyCommandResult(line.removePrefix("OK:"))
       line.startsWith("ERR:") -> {
         val cmd = line.removePrefix("ERR:")
-        _pending.value = emptySet()
+        outstanding.fill(0)
+        publishPending()
         _messages.tryEmit("Lệnh $cmd chưa thực hiện được")
         logLocal("ERROR", "Lệnh $cmd không tới được Node A")
+        bleManager.send("STATUS\n")               // Hỏi lại trạng thái thật để sửa giao diện
       }
       line.startsWith("ALERT:MOTION:") -> {
         val id = line.removePrefix("ALERT:MOTION:").toLongOrNull() ?: 0L
@@ -337,18 +360,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  /** Node A xác nhận "OK:LEDn_ON" / "OK:ALL_OFF": cập nhật đèn tương ứng. */
+  /** Các đèn mà một lệnh tác động: ALL_* -> 1..4, LEDn_* -> n. */
+  private fun ledsOf(cmd: String): List<Int> = when {
+    cmd == "ALL_ON" || cmd == "ALL_OFF" -> listOf(1, 2, 3, 4)
+    cmd.startsWith("LED") && cmd.length >= 7 -> listOfNotNull(cmd[3].digitToIntOrNull()?.takeIf { it in 1..4 })
+    else -> emptyList()
+  }
+
+  /**
+   * Thiết bị xác nhận "OK:<lệnh>": giảm số lệnh đang chờ của đèn đó.
+   * Nếu đèn không có lệnh nào đang chờ (lệnh đến từ nơi khác) thì cập nhật theo lệnh.
+   */
   private fun applyCommandResult(cmd: String) {
+    val on = cmd.endsWith("_ON")
     val states = _ledStates.value.toMutableList()
-    when {
-      cmd == "ALL_ON" || cmd == "ALL_OFF" -> states.indices.forEach { states[it] = cmd == "ALL_ON" }
-      cmd.startsWith("LED") && cmd.length >= 7 -> {
-        val n = cmd[3].digitToIntOrNull() ?: return
-        if (n in 1..4) states[n - 1] = cmd.endsWith("_ON")
-      }
+    for (n in ledsOf(cmd)) {
+      if (outstanding[n - 1] > 0) outstanding[n - 1]-- else states[n - 1] = on
     }
     _ledStates.value = states
-    _pending.value = emptySet()
+    publishPending()
+  }
+
+  private fun publishPending() {
+    _pending.value = (1..4).filter { outstanding[it - 1] > 0 }.toSet()
   }
 
   // ================================================================ điều khiển đèn
@@ -357,7 +391,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     setLed(number, !current)
   }
 
-  /** Bật/tắt một đèn qua kênh đang có (BLE hoặc Blynk). */
+  /** Bật/tắt một đèn qua kênh đang có (BLE hoặc Internet). */
   fun setLed(number: Int, on: Boolean) {
     sendLedCommand("LED${number}_${if (on) "ON" else "OFF"}", listOf(number), on)
   }
@@ -367,53 +401,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     sendLedCommand(if (on) "ALL_ON" else "ALL_OFF", listOf(1, 2, 3, 4), on)
   }
 
+  /**
+   * Gửi lệnh đèn. Giao diện đổi NGAY khi bấm (không khoá ô đèn), thiết bị xác nhận sau.
+   * Bấm liên tục: mỗi lần bấm là 1 lệnh mới, không phải chờ lệnh trước.
+   */
   private fun sendLedCommand(cmd: String, numbers: List<Int>, on: Boolean) {
-    when (channel.value) {
+    val ch = channel.value
+    if (ch == ControlChannel.NONE) {
+      _messages.tryEmit("Chưa có kết nối: hãy kết nối Bluetooth hoặc kiểm tra Internet")
+      return
+    }
+    _ledStates.value = _ledStates.value.mapIndexed { i, old -> if ((i + 1) in numbers) on else old }
+
+    when (ch) {
       ControlChannel.BLE -> {
-        markPending(numbers)
+        numbers.forEach { outstanding[it - 1]++ }
+        publishPending()
         bleManager.send("$cmd\n")
         logLocal("COMMAND", "Gửi $cmd qua Bluetooth", source = connectedName.value ?: "")
-      }
-      ControlChannel.BLYNK -> {
-        markPending(numbers)
-        val s = settings.value
-        viewModelScope.launch {
-          // 1 đèn: ghi 1 chân; nhiều đèn: 1 request batch (thất bại thì ghi lần lượt)
-          var ok = if (numbers.size == 1) blynk.writeLed(s.blynkHost, s.blynkToken, numbers[0], on).isSuccess
-                   else blynk.writeLeds(s.blynkHost, s.blynkToken, numbers, on).isSuccess
-          if (!ok && numbers.size > 1) {
-            ok = true
-            for (n in numbers) ok = blynk.writeLed(s.blynkHost, s.blynkToken, n, on).isSuccess && ok
+        // Quá 4 s chưa xác nhận: bỏ đếm chờ và hỏi lại trạng thái thật (không chặn người dùng)
+        ackTimeoutJob?.cancel()
+        ackTimeoutJob = viewModelScope.launch {
+          delay(4000)
+          if (outstanding.any { it > 0 }) {
+            outstanding.fill(0)
+            publishPending()
+            if (connectionStatus.value == ConnectionStatus.CONNECTED) bleManager.send("STATUS\n")
           }
-          if (ok) {
-            _ledStates.value = _ledStates.value.mapIndexed { i, old -> if ((i + 1) in numbers) on else old }
-            logLocal("COMMAND", "Gửi $cmd qua Blynk", source = "Blynk")
-          } else {
-            _messages.tryEmit("Gửi lệnh qua Blynk thất bại")
-          }
-          _pending.value = _pending.value - numbers.toSet()
         }
       }
-      ControlChannel.NONE -> _messages.tryEmit("Chưa có kết nối: hãy kết nối Bluetooth hoặc kiểm tra Internet")
-    }
-  }
-
-  /** Đánh dấu đèn đang chờ phản hồi; quá 6 s không có phản hồi thì bỏ đánh dấu và báo lỗi. */
-  private fun markPending(numbers: List<Int>) {
-    _pending.value = _pending.value + numbers
-    viewModelScope.launch {
-      delay(6000)
-      if (_pending.value.any { it in numbers }) {
-        _pending.value = _pending.value - numbers.toSet()
-        _messages.tryEmit("Thiết bị chưa phản hồi, vui lòng thử lại")
+      ControlChannel.CLOUD -> {
+        lastCloudWrite = System.currentTimeMillis()
+        _pending.value = _pending.value + numbers
+        val s = settings.value
+        viewModelScope.launch {
+          val ok = cloud.writeLeds(s.supabaseUrl, s.supabaseKey, numbers, on)
+          lastCloudWrite = System.currentTimeMillis()
+          _pending.value = _pending.value - numbers.toSet()
+          if (ok) {
+            logLocal("COMMAND", "Gửi $cmd qua Internet (Supabase)", source = "Supabase")
+          } else {
+            _messages.tryEmit("Gửi lệnh qua Internet thất bại")
+            pollCloud(force = true)
+          }
+        }
       }
+      ControlChannel.NONE -> Unit
     }
   }
 
   /** Yêu cầu thiết bị gửi lại trạng thái (nút làm mới). */
   fun requestStatus() {
     if (connectionStatus.value == ConnectionStatus.CONNECTED) bleManager.send("STATUS\n")
-    else viewModelScope.launch { pollBlynk(force = true) }
+    else viewModelScope.launch { pollCloud(force = true) }
   }
 
   // ================================================================ tiện ích: đến gần / sinh trắc học
@@ -443,12 +483,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       turnOnTarget(target)
       return
     }
-    // Chưa kết nối BLE: kết nối rồi gửi trong onConnected; quá 12 s vẫn chưa được thì thử qua Blynk
+    // Chưa kết nối BLE: kết nối rồi gửi trong onConnected; quá 12 s vẫn chưa được thì gửi qua Internet
     pendingProximity = true
     connectForProximity(force = true)
     viewModelScope.launch {
       delay(12_000)
-      if (pendingProximity && channel.value == ControlChannel.BLYNK) {
+      if (pendingProximity && channel.value == ControlChannel.CLOUD) {
         pendingProximity = false
         turnOnTarget(target)
       }
@@ -515,20 +555,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   /** Hiện một thông báo ngắn (Snackbar). */
   fun showMessage(message: String) { _messages.tryEmit(message) }
 
-  // ================================================================ Blynk
-  /** Kiểm tra Blynk; nếu không dùng BLE thì đọc trạng thái đèn từ V1..V4. */
-  private suspend fun pollBlynk(force: Boolean = false) {
+  // ================================================================ Internet (Supabase device_states)
+  /** Đọc bảng device_states: Node S có trực tuyến không; khi không dùng BLE thì lấy trạng thái đèn từ bảng. */
+  private suspend fun pollCloud(force: Boolean = false) {
     val s = settings.value
-    if (s.blynkToken.isBlank() || !isOnline.value) {
-      _blynkStatus.value = BlynkStatus(error = if (s.blynkToken.isBlank()) "Chưa nhập token" else "Không có Internet")
+    if (s.supabaseUrl.isBlank() || !isOnline.value) {
+      _cloudStatus.value = CloudStatus(error = if (s.supabaseUrl.isBlank()) "Chưa nhập Supabase URL" else "Không có Internet")
       return
     }
-    val status = blynk.checkStatus(s.blynkHost, s.blynkToken)
-    _blynkStatus.value = status
-    val useBlynkStates = connectionStatus.value != ConnectionStatus.CONNECTED && _pending.value.isEmpty()
-    if (status.reachable && (useBlynkStates || force)) {
-      val values = blynk.readLeds(s.blynkHost, s.blynkToken)
-      _ledStates.value = _ledStates.value.mapIndexed { i, old -> values.getOrNull(i) ?: old }
+    val snap = cloud.read(s.supabaseUrl, s.supabaseKey)
+    _cloudStatus.value = CloudStatus(
+      reachable = snap.reachable,
+      deviceOnline = snap.online,
+      lastSeen = snap.lastSeen,
+      lastChecked = System.currentTimeMillis(),
+      error = snap.error
+    )
+    val useCloudStates = connectionStatus.value != ConnectionStatus.CONNECTED &&
+      _pending.value.isEmpty() && System.currentTimeMillis() - lastCloudWrite > 2500
+    if (snap.reachable && (useCloudStates || force)) {
+      _ledStates.value = _ledStates.value.mapIndexed { i, old -> snap.leds.getOrNull(i) ?: old }
     }
   }
 
@@ -569,7 +615,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
   fun updateSettings(transform: (AppSettings) -> AppSettings) {
     settingsStore.update(transform)
-    viewModelScope.launch { pollBlynk() }
+    viewModelScope.launch { pollCloud() }
   }
 
   /** Số lần chuyển động trong hôm nay. */
