@@ -1,132 +1,104 @@
 /*
  * ============================================================================
- *  NODE B - NÚT CẢM BIẾN CHUYỂN ĐỘNG (PIR HC-SR501)           (phiên bản v3)
- *  Board   : ESP32-S3-WROOM-1
- *  Thư viện: NimBLE-Arduino 2.x, Preferences (có sẵn trong gói esp32)
+ *  NODE B - CẢM BIẾN CHUYỂN ĐỘNG PIR (BROADCASTER BLE + NGỦ SÂU)   (bản v4, dựa trên v2)
+ *  Board   : ESP32-S3-WROOM-1 (N16R8)      Thư viện: NimBLE-Arduino 2.x
  * ----------------------------------------------------------------------------
- *  Nguyên lý hoạt động:
- *   - Bình thường chip ở chế độ Deep Sleep (rất ít tốn điện), chỉ khối RTC
- *     theo dõi chân PIR (GPIO4). Khi PIR lên mức HIGH thì chip thức dậy.
- *   - Khi có chuyển động: bật LED cảnh báo, tăng mã sự kiện, quảng bá gói
- *     "MOTION:<id>|<hmac>" trong 3 giây cho Node S bắt được.
- *   - Giữ LED sáng tới khi PIR trở về LOW (hết chuyển động), rồi ngủ lại.
- *   - Mã sự kiện lưu trong NVS (flash) nên không bị lặp lại kể cả khi rút pin,
- *     tránh việc Node S tưởng là gói trùng và bỏ qua.
+ *  - Bình thường chip NGỦ SÂU (vài chục µA), cảm biến PIR nối GPIO4 đánh thức (EXT0).
+ *  - Khi có chuyển động: tăng mã sự kiện, bật LED GPIO7, phát quảng bá BLE 3 giây
+ *    gói "MOTION:<id>|<hmac>" trong Manufacturer Data để Node S bắt được.
+ *  - Chờ PIR nhả về mức LOW (tối đa 8 s) rồi ngủ lại.
+ *  Thay đổi so với v2: thêm chú thích; giữ điện trở kéo xuống của GPIO4 cả trong
+ *  lúc ngủ sâu (rtc_gpio_pulldown_en) để chân không bị "trôi" gây thức dậy nhầm.
  * ============================================================================
  */
-
 #include <Arduino.h>
 #include <NimBLEDevice.h>
-#include <Preferences.h>          // Lưu mã sự kiện vào flash
-#include "mbedtls/md.h"           // Tính chữ ký HMAC-SHA256
-#include "esp_sleep.h"            // Hàm Deep Sleep và nguồn đánh thức
-#include "driver/rtc_io.h"        // Điện trở kéo xuống cho chân RTC khi ngủ
+#include "mbedtls/md.h"
+#include "esp_sleep.h"
+#include "driver/rtc_io.h"
 
-// ============================== CẤU HÌNH ===================================
-static const gpio_num_t PIN_PIR_SENSOR = GPIO_NUM_4;   // Chân OUT của HC-SR501 (phải là RTC GPIO)
-static const uint8_t    PIN_ALERT_LED  = 7;            // LED sáng khi có chuyển động
+#define PIN_PIR_SENSOR   GPIO_NUM_4   // Chân tín hiệu cảm biến PIR (phải là chân RTC để đánh thức)
+#define PIN_ALERT_LED    7            // LED báo có chuyển động
+#define AWAKE_DURATION   3000         // Thời gian phát quảng bá BLE (ms)
 
-static const char* DEVICE_NAME = "NODE_B";
-static const char* SECRET_KEY  = "DOI_KHOA_BI_MAT_NAY";   // Khóa HMAC dùng chung
+const char* SECRET_KEY = "DOI_KHOA_BI_MAT_NAY";   // Khoá HMAC dùng chung
 
-static const uint32_t ADVERTISE_DURATION_MS  = 3000;   // Thời gian phát gói mỗi sự kiện
-static const uint32_t PIR_RELEASE_TIMEOUT_MS = 8000;   // Chờ PIR về LOW tối đa 8 s
+#define SERVICE_UUID_B   "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define CHAR_MOTION_UUID "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
-// ============================== HMAC =======================================
-// Tính HMAC-SHA256 của message, lấy 8 ký tự hex đầu làm chữ ký (giống Node A, Node S)
-String computeShortHMAC(const String& message) {
-    uint8_t hmac[32];
+// Biến nằm trong bộ nhớ RTC: KHÔNG bị xoá khi ngủ sâu -> đếm tăng dần qua các lần thức
+RTC_DATA_ATTR uint32_t motionCounter = 0;
+
+// HMAC-SHA256 rút gọn 8 ký tự hex: Node S dùng để kiểm tra gói tin là thật
+String computeShortHMAC(const String& message, const char* key) {
+    byte hmacResult[32];
     mbedtls_md_context_t ctx;
     mbedtls_md_init(&ctx);
     mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
-    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)SECRET_KEY, strlen(SECRET_KEY));
+    mbedtls_md_hmac_starts(&ctx, (const unsigned char*)key, strlen(key));
     mbedtls_md_hmac_update(&ctx, (const unsigned char*)message.c_str(), message.length());
-    mbedtls_md_hmac_finish(&ctx, hmac);
+    mbedtls_md_hmac_finish(&ctx, hmacResult);
     mbedtls_md_free(&ctx);
-
-    char hex[9];
-    for (int i = 0; i < 4; i++) sprintf(hex + i * 2, "%02x", hmac[i]);
-    hex[8] = '\0';
-    return String(hex);
+    char hexStr[9];
+    for (int i = 0; i < 4; i++) sprintf(hexStr + (i * 2), "%02x", hmacResult[i]);
+    hexStr[8] = '\0';
+    return String(hexStr);
 }
 
-// ============================== CHỨC NĂNG ==================================
-// Kiểm tra chip vừa thức dậy có phải do cảm biến PIR hay không
-bool isMotionWakeup() {
-    return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 ||
-           digitalRead(PIN_PIR_SENSOR) == HIGH;
-}
-
-// Tăng mã sự kiện và lưu vào NVS, trả về mã mới
-uint32_t nextMotionId() {
-    Preferences nvs;
-    nvs.begin("node_b", false);
-    uint32_t id = nvs.getUInt("motionId", 0) + 1;
-    nvs.putUInt("motionId", id);
-    nvs.end();
-    return id;
-}
-
-// Bật BLE, đặt gói sự kiện vào Manufacturer Data, quảng bá 3 s rồi tắt hẳn BLE.
-// Node B chỉ phát (Broadcaster), không cần ai kết nối nên rất nhanh và tiết kiệm.
-void broadcastMotionEvent(const String& packet) {
-    NimBLEDevice::init(DEVICE_NAME);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-    NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
-    pAdvertising->setManufacturerData(std::string(packet.c_str()));
-    pAdvertising->start();
-    Serial.println("[NODE B] Đang quảng bá: " + packet);
-
-    delay(ADVERTISE_DURATION_MS);
-
-    NimBLEDevice::deinit(true);                    // Tắt BLE, giải phóng bộ nhớ trước khi ngủ
-}
-
-// Chờ PIR trở về LOW (hết chuyển động). Nếu ngủ khi chân còn HIGH thì chip sẽ
-// bị đánh thức lại ngay bởi chính sự kiện vừa xử lý.
-void waitForPirRelease() {
-    uint32_t start = millis();
-    while (digitalRead(PIN_PIR_SENSOR) == HIGH && millis() - start < PIR_RELEASE_TIMEOUT_MS) {
-        delay(100);
-    }
-}
-
-// Xử lý trọn vẹn một lần phát hiện chuyển động
-void handleMotion() {
-    digitalWrite(PIN_ALERT_LED, HIGH);             // Báo hiệu ngay tại Node B
-    uint32_t id = nextMotionId();
-    Serial.printf("[NODE B] PHÁT HIỆN CHUYỂN ĐỘNG #%u\n", id);
-
-    String msg = "MOTION:" + String(id);
-    broadcastMotionEvent(msg + "|" + computeShortHMAC(msg));
-
-    waitForPirRelease();
-    digitalWrite(PIN_ALERT_LED, LOW);
-}
-
-// Cấu hình đánh thức bằng chân PIR (EXT0, mức HIGH) rồi vào Deep Sleep
-void enterDeepSleep() {
-    rtc_gpio_pullup_dis(PIN_PIR_SENSOR);
-    rtc_gpio_pulldown_en(PIN_PIR_SENSOR);              // Giữ chân ở LOW khi ngủ, chống nhiễu
-    esp_sleep_enable_ext0_wakeup(PIN_PIR_SENSOR, 1);   // Thức dậy khi PIR = HIGH
-
-    Serial.println("[NODE B] Vào Deep Sleep.\n");
-    Serial.flush();
-    esp_deep_sleep_start();                            // Từ đây chip ngủ, thức dậy sẽ chạy lại setup()
-}
-
-// ============================== CHƯƠNG TRÌNH CHÍNH =========================
-// Mỗi lần thức dậy chip chạy lại từ setup(), nên toàn bộ xử lý nằm ở đây
 void setup() {
     Serial.begin(115200);
     pinMode(PIN_PIR_SENSOR, INPUT_PULLDOWN);
     pinMode(PIN_ALERT_LED, OUTPUT);
+
+    esp_sleep_wakeup_cause_t wakeupReason = esp_sleep_get_wakeup_cause();
+
+    // ---- Thức dậy do PIR (hoặc PIR đang ở mức cao) -> có chuyển động thật
+    if (wakeupReason == ESP_SLEEP_WAKEUP_EXT0 || digitalRead(PIN_PIR_SENSOR) == HIGH) {
+        motionCounter++;                                   // Mỗi lần chuyển động 1 mã mới
+        digitalWrite(PIN_ALERT_LED, HIGH);
+        Serial.printf("[NODE B] PHÁT HIỆN CHUYỂN ĐỘNG! (#%u)\n", motionCounter);
+
+        // Gói tin có ký: "MOTION:12|a1b2c3d4"
+        String msg = "MOTION:" + String(motionCounter);
+        String securePacket = msg + "|" + computeShortHMAC(msg, SECRET_KEY);
+
+        // Khởi tạo BLE và phát quảng bá gói tin trong Manufacturer Data
+        NimBLEDevice::init("NODE_B");
+        NimBLEServer* pServer = NimBLEDevice::createServer();
+        NimBLEService* pService = pServer->createService(SERVICE_UUID_B);
+        NimBLECharacteristic* pMotionChar = pService->createCharacteristic(
+            CHAR_MOTION_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+        pMotionChar->setValue(securePacket.c_str());
+        pService->start();
+
+        NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
+        pAdvertising->setManufacturerData(std::string(securePacket.c_str()));
+        pAdvertising->start();
+        Serial.println("[NODE B] Đã phát sóng BLE: " + securePacket);
+
+        // 1. Phát đúng 3 giây (Node S quét liên tục nên chắc chắn bắt được)
+        unsigned long startTime = millis();
+        while (millis() - startTime < AWAKE_DURATION) {
+            pMotionChar->notify();
+            delay(300);
+        }
+        NimBLEDevice::deinit(true);                        // Tắt BLE để tiết kiệm pin
+        digitalWrite(PIN_ALERT_LED, LOW);
+
+        // 2. Chờ PIR nhả về LOW (tối đa 8 s) để không bị đánh thức lại ngay
+        Serial.println("[NODE B] Chờ cảm biến PIR nhả về mức LOW...");
+        unsigned long waitLowStart = millis();
+        while (digitalRead(PIN_PIR_SENSOR) == HIGH && (millis() - waitLowStart < 8000)) delay(200);
+    }
+
     digitalWrite(PIN_ALERT_LED, LOW);
 
-    if (isMotionWakeup()) handleMotion();          // Có chuyển động thì xử lý
-    enterDeepSleep();                              // Luôn kết thúc bằng việc ngủ lại
+    // ---- Cấu hình đánh thức và đi ngủ
+    rtc_gpio_pullup_dis(PIN_PIR_SENSOR);
+    rtc_gpio_pulldown_en(PIN_PIR_SENSOR);                  // Giữ kéo xuống khi ngủ (chống thức nhầm)
+    esp_sleep_enable_ext0_wakeup(PIN_PIR_SENSOR, 1);       // PIR lên mức HIGH -> thức dậy
+    Serial.println("[NODE B] Vào Deep Sleep chờ chuyển động tiếp theo...\n");
+    esp_deep_sleep_start();
 }
 
-void loop() {
-    // Không dùng: chip luôn vào Deep Sleep ở cuối setup()
-}
+void loop() {}   // Không dùng: mỗi lần thức dậy chương trình chạy lại từ setup()
