@@ -56,7 +56,7 @@ import com.example.ui.components.InfoRow
 import com.example.ui.components.SectionCard
 import com.example.viewmodel.MainViewModel
 
-/** Tab "Cài đặt": Bluetooth, thông báo, cấu hình Blynk / Supabase, xoá dữ liệu, giới thiệu. */
+/** Tab "Cài đặt": Bluetooth, thông báo, cấu hình Supabase, xoá dữ liệu, giới thiệu. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: MainViewModel) {
@@ -69,12 +69,9 @@ fun SettingsScreen(vm: MainViewModel) {
   var enrollFace by remember { mutableStateOf(false) }
 
   // Bản nháp các ô nhập: chỉ lưu khi bấm "Lưu cấu hình"
-  var blynkHost by remember(s.blynkHost) { mutableStateOf(s.blynkHost) }
-  var blynkToken by remember(s.blynkToken) { mutableStateOf(s.blynkToken) }
   var supaUrl by remember(s.supabaseUrl) { mutableStateOf(s.supabaseUrl) }
   var supaKey by remember(s.supabaseKey) { mutableStateOf(s.supabaseKey) }
-  val dirty = blynkHost != s.blynkHost || blynkToken != s.blynkToken ||
-    supaUrl != s.supabaseUrl || supaKey != s.supabaseKey
+  val dirty = supaUrl != s.supabaseUrl || supaKey != s.supabaseKey
 
   Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -122,7 +119,7 @@ fun SettingsScreen(vm: MainViewModel) {
     // ---- Khuôn mặt
     SectionCard(title = "Khuôn mặt (quét bằng camera)", icon = Icons.Filled.Face) {
       InfoRow("Trạng thái", if (faceCount > 0) "Đã đăng ký ($faceCount mẫu)" else "Chưa đăng ký")
-      InfoRow("Model nhận diện", faceModel ?: "Thiếu file .tflite")
+      InfoRow("Model nhận diện", faceModel ?: "Chưa có (tự tải khi quét lần đầu)")
       Spacer(Modifier.height(6.dp))
       var faceTh by remember(s.faceThreshold) { mutableStateOf(s.faceThreshold) }
       Text("Ngưỡng độ giống: ${String.format(java.util.Locale.US, "%.2f", faceTh)}", style = MaterialTheme.typography.bodyLarge)
@@ -147,12 +144,7 @@ fun SettingsScreen(vm: MainViewModel) {
     }
 
     // ---- Cloud
-    SectionCard(title = "Kết nối Cloud", icon = Icons.Filled.Cloud) {
-      OutlinedTextField(blynkHost, { blynkHost = it.trim() }, label = { Text("Máy chủ Blynk") },
-        singleLine = true, modifier = Modifier.fillMaxWidth())
-      Spacer(Modifier.height(8.dp))
-      SecretField("Blynk Auth Token", blynkToken) { blynkToken = it.trim() }
-      Spacer(Modifier.height(8.dp))
+    SectionCard(title = "Supabase (nhật ký + điều khiển qua Wi-Fi)", icon = Icons.Filled.Cloud) {
       OutlinedTextField(supaUrl, { supaUrl = it.trim() }, label = { Text("Supabase URL") },
         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
         modifier = Modifier.fillMaxWidth())
@@ -163,10 +155,10 @@ fun SettingsScreen(vm: MainViewModel) {
         OutlinedButton(onClick = {
           // Khôi phục giá trị mặc định (trùng với cấu hình trong node_s)
           val d = AppSettings()
-          blynkHost = d.blynkHost; blynkToken = d.blynkToken; supaUrl = d.supabaseUrl; supaKey = d.supabaseKey
+          supaUrl = d.supabaseUrl; supaKey = d.supabaseKey
         }, modifier = Modifier.weight(1f)) { Text("Mặc định") }
         Button(onClick = {
-          vm.updateSettings { it.copy(blynkHost = blynkHost, blynkToken = blynkToken, supabaseUrl = supaUrl, supabaseKey = supaKey) }
+          vm.updateSettings { it.copy(supabaseUrl = supaUrl, supabaseKey = supaKey) }
           vm.refreshCloudLogs()
         }, enabled = dirty, modifier = Modifier.weight(1f)) { Text("Lưu cấu hình") }
       }

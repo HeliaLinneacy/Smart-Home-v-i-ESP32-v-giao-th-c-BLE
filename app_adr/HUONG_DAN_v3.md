@@ -13,7 +13,7 @@ Nếu chưa chạy câu này Node S vẫn hoạt động: lần đầu bị lỗ
 |---|---|---|
 | node_a | NimBLE-Arduino 2.x | Nhớ trạng thái 4 LED trong flash (NVS) – mất điện bật lại vẫn đúng |
 | node_b | NimBLE-Arduino 2.x | Chỉ LED của Node B sáng khi có chuyển động, sau đó ngủ sâu |
-| node_s | NimBLE-Arduino 2.x, Blynk, ArduinoJson 7 | **Tools → Partition Scheme** phải chọn loại có SPIFFS/LittleFS (vd. "Default 4MB with spiffs" hoặc "8M with spiffs") vì log offline lưu ở `/pending_logs.txt` |
+| node_s | NimBLE-Arduino 2.x, Blynk, ArduinoJson 7 | **Tools → Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)"**. Chương trình khoảng 1,34 MB nên không vừa vùng 1,2 MB của "Default 4MB"; cần phân vùng SPIFFS vì log offline lưu ở `/pending_logs.txt`. Flash 8 MB thì chọn được "8M with spiffs (3MB APP/1.5MB SPIFFS)" |
 
 ## 3. Đồng bộ dữ liệu khi mất Wi-Fi (node_s/logSync.h)
 1. Mọi sự kiện (bật/tắt đèn, chuyển động) → hàng đợi RAM (30 bản ghi) → ghi ngay xuống flash LittleFS.

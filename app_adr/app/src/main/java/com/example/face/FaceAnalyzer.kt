@@ -48,7 +48,7 @@ class FaceAnalyzer(
       }
       val face = faces[0]
       val box = face.boundingBox
-      val bigEnough = box.width() >= bitmap.width * 0.28f
+      val bigEnough = box.width() >= bitmap.width * 0.22f     // Mặt chiếm >= 22% chiều ngang khung hình
       val frontal = abs(face.headEulerAngleY) < 18f && abs(face.headEulerAngleZ) < 18f && abs(face.headEulerAngleX) < 20f
       val embedding = if (embedder != null && bigEnough && frontal) {
         cropFace(bitmap, box)?.let { embedder.embed(it) }

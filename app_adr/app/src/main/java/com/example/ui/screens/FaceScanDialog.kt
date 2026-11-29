@@ -36,7 +36,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +55,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.face.FaceAnalyzer
 import com.example.face.FaceEmbedder
+import com.example.face.FaceModelProvider
 import com.example.face.FaceMode
 import com.example.face.FaceProfileStore
 import com.example.face.FaceSession
@@ -62,6 +65,7 @@ import com.example.ui.theme.StatusOnline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -92,12 +96,47 @@ fun FaceScanDialog(
   val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { camGranted = it }
   LaunchedEffect(Unit) { if (!camGranted) camLauncher.launch(Manifest.permission.CAMERA) }
 
-  // ---- Nạp model FaceNet trên luồng nền
+  // ---- Nạp model nhận diện trên luồng nền (assets hoặc model đã tải về)
   var embedder by remember { mutableStateOf<FaceEmbedder?>(null) }
   var modelMissing by remember { mutableStateOf(false) }
-  LaunchedEffect(Unit) {
+  var modelVersion by remember { mutableIntStateOf(0) }          // Tăng lên khi vừa tải/nhập model xong -> nạp lại
+  var downloading by remember { mutableStateOf(false) }
+  var downloadText by remember { mutableStateOf("") }
+  val scope = rememberCoroutineScope()
+
+  // Tải model từ Internet (thử nhiều nguồn)
+  fun startDownload() {
+    if (downloading) return
+    downloading = true
+    downloadText = "Đang chuẩn bị tải model..."
+    scope.launch {
+      val name = FaceModelProvider.download(ctx) { msg -> downloadText = msg }
+      downloading = false
+      if (name != null) { downloadText = "Đã tải $name"; modelVersion++ }
+      else downloadText = "Không tải được model từ Internet. Hãy kiểm tra mạng rồi thử lại, hoặc chọn file .tflite có sẵn trong máy."
+    }
+  }
+  // Chọn file .tflite trong máy
+  val pickModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    if (uri != null) scope.launch {
+      downloading = true
+      downloadText = "Đang kiểm tra file..."
+      val name = FaceModelProvider.importFrom(ctx, uri)
+      downloading = false
+      if (name != null) { downloadText = "Đã nhập $name"; modelVersion++ }
+      else downloadText = "File không phải model nhận diện khuôn mặt TFLite hợp lệ"
+    }
+  }
+
+  LaunchedEffect(modelVersion) {
     val e = withContext(Dispatchers.IO) { FaceEmbedder.load(ctx) }
-    if (e == null) modelMissing = true else embedder = e
+    if (e == null) {
+      modelMissing = true
+      if (modelVersion == 0) startDownload()        // Lần đầu thiếu model: tự tải luôn
+    } else {
+      modelMissing = false
+      embedder = e
+    }
   }
 
   // ---- Trạng thái quét (cập nhật từ luồng phân tích camera)
@@ -194,11 +233,31 @@ fun FaceScanDialog(
           !camGranted -> StatusBlock(Icons.Filled.CameraAlt, "Cần quyền Camera để quét khuôn mặt") {
             Button(onClick = { camLauncher.launch(Manifest.permission.CAMERA) }) { Text("Cấp quyền Camera") }
           }
-          modelMissing -> StatusBlock(
-            Icons.Filled.ErrorOutline,
-            "Thiếu file model nhận diện (facenet.tflite).\nBuild lại app khi có mạng để Gradle tự tải, " +
-              "hoặc chép file vào app/src/main/assets/"
-          ) {}
+          modelMissing -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            // Chưa có model: tải tự động / chọn file
+            if (downloading) {
+              CircularProgressIndicator(Modifier.size(56.dp))
+              Spacer(Modifier.height(16.dp))
+              Text("Lần đầu dùng: đang tải model nhận diện khuôn mặt", style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center)
+              Spacer(Modifier.height(6.dp))
+              Text(downloadText, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+              StatusBlock(Icons.Filled.ErrorOutline, downloadText.ifBlank { "Chưa có model nhận diện khuôn mặt" }) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                  Button(onClick = { startDownload() }) { Text("Tải model (cần Internet)") }
+                  Spacer(Modifier.height(8.dp))
+                  OutlinedButton(onClick = { pickModel.launch(arrayOf("*/*")) }) { Text("Chọn file .tflite trong máy") }
+                }
+              }
+            }
+          }
+          emb == null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(Modifier.size(56.dp))
+            Spacer(Modifier.height(12.dp))
+            Text("Đang nạp model nhận diện...", style = MaterialTheme.typography.bodyMedium)
+          }
           else -> {
             // Khung camera tròn + vòng tiến trình
             val ringColor = when {

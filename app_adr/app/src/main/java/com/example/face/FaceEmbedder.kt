@@ -72,25 +72,37 @@ class FaceEmbedder private constructor(
     /** Tên file model được tìm trong thư mục assets (theo thứ tự ưu tiên). */
     val MODEL_FILES = listOf("facenet.tflite", "facenet_512.tflite", "mobile_face_net.tflite", "MobileFaceNet.tflite")
 
-    /** Tên model có trong assets (null = chưa có model). */
+    /** Tên model đang dùng: ưu tiên file trong assets, sau đó model đã tải/nhập (null = chưa có). */
     fun findModel(context: Context): String? {
       val files = try { context.assets.list("")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
-      return MODEL_FILES.firstOrNull { it in files }
+      return MODEL_FILES.firstOrNull { it in files } ?: FaceModelProvider.downloadedName(context)
     }
 
     /** Nạp model (mất ~0,5 s, gọi trên luồng nền). Trả về null nếu thiếu model hoặc model lỗi. */
     fun load(context: Context): FaceEmbedder? {
-      val name = findModel(context) ?: return null
+      val files = try { context.assets.list("")?.toSet() ?: emptySet() } catch (_: Exception) { emptySet() }
+      // 1. Model đóng gói sẵn trong app (assets)
+      MODEL_FILES.firstOrNull { it in files }?.let { name ->
+        try {
+          val bytes = context.assets.open(name).use { it.readBytes() }
+          return create(bytes, name)
+        } catch (_: Throwable) { /* thử nguồn tiếp theo */ }
+      }
+      // 2. Model đã tải về / người dùng chọn (files/face_model.tflite)
+      val name = FaceModelProvider.downloadedName(context) ?: return null
       return try {
-        val bytes = context.assets.open(name).use { it.readBytes() }
-        val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
-        buffer.put(bytes)
-        buffer.rewind()
-        val options = Interpreter.Options().setNumThreads(4)
-        FaceEmbedder(Interpreter(buffer, options), name)
+        create(FaceModelProvider.modelFile(context).readBytes(), name)
       } catch (_: Throwable) {
         null
       }
+    }
+
+    private fun create(bytes: ByteArray, name: String): FaceEmbedder {
+      val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+      buffer.put(bytes)
+      buffer.rewind()
+      val options = Interpreter.Options().setNumThreads(4)
+      return FaceEmbedder(Interpreter(buffer, options), name)
     }
   }
 }
