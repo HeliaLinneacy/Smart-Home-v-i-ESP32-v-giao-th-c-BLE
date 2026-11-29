@@ -278,7 +278,10 @@ class BleManager(private val context: Context) {
       return
     }
 
-    _connectionStatus.value = ConnectionStatus.SCANNING
+    // Không ghi đè trạng thái khi đang kết nối (quét để tìm thêm thiết bị)
+    if (_connectionStatus.value == ConnectionStatus.DISCONNECTED) {
+      _connectionStatus.value = ConnectionStatus.SCANNING
+    }
 
     // 1. Chỉ lấy thiết bị đã ghép đôi (Bonded) hợp lệ
     val bondedList = mutableListOf<DiscoveredDevice>()
@@ -467,6 +470,23 @@ class BleManager(private val context: Context) {
         _discoveredDevices.value = listOf(simulatedDevice) + _discoveredDevices.value
       }
     }
+  }
+
+  /** Kết nối lại theo địa chỉ MAC đã lưu (dùng cho tự kết nối lại khi mất kết nối). */
+  @SuppressLint("MissingPermission")
+  fun connectByAddress(name: String, address: String): Boolean {
+    val dev = try { bluetoothAdapter?.getRemoteDevice(address) } catch (_: Exception) { null } ?: return false
+    connect(
+      DiscoveredDevice(
+        name = name,
+        address = address,
+        rssi = 0,
+        device = dev,
+        deviceType = DeviceType.BLE,
+        isEsp32 = true
+      )
+    )
+    return true
   }
 
   @SuppressLint("MissingPermission")
