@@ -20,7 +20,10 @@ data class AppSettings(
   val proximityThreshold: Int = -65,      // Ngưỡng RSSI (dBm) coi là "ở gần"
   val proximityTarget: Int = 0,           // Đèn được bật khi đến gần: 0 = tất cả, 1..4 = từng đèn
   val bioTarget: Int = 0,                 // Đèn được bật sau khi quét mặt/vân tay: 0 = tất cả, 1..4
-  val faceThreshold: Float = 0.6f         // Ngưỡng độ giống khuôn mặt (cosine) để coi là đúng người
+  val faceThreshold: Float = 0.6f,        // Ngưỡng độ giống khuôn mặt (cosine) để coi là đúng người
+  // ---- Điều khiển bằng giọng nói
+  val voiceTarget: Int = 0,               // Đèn khi nói "Bật đèn"/"Tắt đèn" không kèm số: 0 = tất cả, 1..4
+  val voiceSpeak: Boolean = true          // Đọc câu xác nhận sau khi thực hiện lệnh
 ) {
   companion object {
     const val DEFAULT_SUPABASE_KEY =
@@ -49,7 +52,9 @@ class SettingsStore(context: Context) {
       proximityThreshold = prefs.getInt("proximity_threshold", d.proximityThreshold),
       proximityTarget = prefs.getInt("proximity_target", d.proximityTarget),
       bioTarget = prefs.getInt("bio_target", d.bioTarget),
-      faceThreshold = prefs.getFloat("face_threshold", d.faceThreshold)
+      faceThreshold = prefs.getFloat("face_threshold", d.faceThreshold),
+      voiceTarget = prefs.getInt("voice_target", d.voiceTarget),
+      voiceSpeak = prefs.getBoolean("voice_speak", d.voiceSpeak)
     )
   }
 
@@ -71,6 +76,8 @@ class SettingsStore(context: Context) {
       .putInt("proximity_target", s.proximityTarget)
       .putInt("bio_target", s.bioTarget)
       .putFloat("face_threshold", s.faceThreshold)
+      .putInt("voice_target", s.voiceTarget)
+      .putBoolean("voice_speak", s.voiceSpeak)
       .apply()
   }
 }

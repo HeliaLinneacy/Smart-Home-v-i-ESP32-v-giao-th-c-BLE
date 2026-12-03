@@ -114,6 +114,12 @@ fun SettingsScreen(vm: MainViewModel) {
       Spacer(Modifier.height(10.dp))
       Text("Đèn bật sau khi quét mặt / vân tay", style = MaterialTheme.typography.bodyLarge)
       TargetChips(s.bioTarget) { t -> vm.updateSettings { it.copy(bioTarget = t) } }
+      Spacer(Modifier.height(10.dp))
+      Text("Giọng nói: \"Bật đèn\" / \"Tắt đèn\" không nói số đèn sẽ áp dụng cho", style = MaterialTheme.typography.bodyLarge)
+      TargetChips(s.voiceTarget) { t -> vm.updateSettings { it.copy(voiceTarget = t) } }
+      SwitchRow("Đọc xác nhận lệnh giọng nói", "Ví dụ: \"Đã bật đèn 1\" (cần giọng đọc tiếng Việt trên máy)", s.voiceSpeak) { on ->
+        vm.updateSettings { it.copy(voiceSpeak = on) }
+      }
     }
 
     // ---- Khuôn mặt

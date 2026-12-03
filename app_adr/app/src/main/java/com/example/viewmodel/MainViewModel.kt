@@ -1,5 +1,7 @@
 package com.example.viewmodel
 
+import com.example.voice.VoiceAction
+import com.example.voice.VoiceCommandParser
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -50,6 +52,9 @@ data class LedUi(
 
 /** Một lần phát hiện chuyển động (gộp từ BLE và từ nhật ký đám mây). */
 data class MotionAlert(val id: Long, val time: Long, val source: String)
+
+/** Kết quả một lệnh giọng nói: heard = câu đã nghe được, message = câu xác nhận / lỗi. */
+data class VoiceOutcome(val success: Boolean, val heard: String, val message: String)
 
 /** Trạng thái đồng bộ nhật ký từ Supabase về điện thoại. */
 /** Trạng thái chức năng "đến gần tự bật đèn" để hiển thị. */
@@ -566,6 +571,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun onBiometricError(message: String) { _messages.tryEmit(message) }
+
+  // ================================================================ điều khiển bằng giọng nói
+  /**
+   * Xử lý kết quả nhận dạng giọng nói. Thử lần lượt các phương án câu chữ (tốt nhất trước),
+   * phương án đầu tiên hiểu được thì thực hiện. Trả về kết quả để hộp thoại hiển thị / đọc lên.
+   */
+  fun handleVoiceCommand(candidates: List<String>): VoiceOutcome {
+    val heard = candidates.firstOrNull().orEmpty()
+    val target = settings.value.voiceTarget
+    var matched: Pair<String, List<VoiceAction>>? = null
+    for (c in candidates) {
+      val actions = VoiceCommandParser.parse(c, target)
+      if (actions.isNotEmpty()) { matched = c to actions; break }
+    }
+    if (matched == null) {
+      return VoiceOutcome(false, heard, "Chưa hiểu lệnh. Hãy nói, ví dụ: \"Bật đèn\", \"Tắt đèn 2\", \"Tắt tất cả\".")
+    }
+    if (channel.value == ControlChannel.NONE) {
+      return VoiceOutcome(false, matched.first, "Chưa có kết nối: hãy kết nối Bluetooth hoặc bật Internet.")
+    }
+    val (text, actions) = matched
+    actions.forEach { a ->
+      if (a.leds.size == 4) setAll(a.on) else a.leds.forEach { setLed(it, a.on) }
+    }
+    val summary = VoiceCommandParser.describe(actions)
+    logLocal("COMMAND", "Giọng nói \"$text\" -> $summary", source = "Giọng nói")
+    return VoiceOutcome(true, text, "Đã ${summary.replaceFirstChar { it.lowercase() }}")
+  }
 
   /** Hiện một thông báo ngắn (Snackbar). */
   fun showMessage(message: String) { _messages.tryEmit(message) }
