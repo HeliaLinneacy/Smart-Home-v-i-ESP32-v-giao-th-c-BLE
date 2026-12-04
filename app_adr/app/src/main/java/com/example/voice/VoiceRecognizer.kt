@@ -22,8 +22,15 @@ sealed interface VoiceState {
   data class Processing(val partial: String = "") : VoiceState
   /** candidates: các phương án câu chữ, phương án tốt nhất đứng đầu. */
   data class Result(val candidates: List<String>) : VoiceState
-  /** canUseSystemDialog = true: nên thử hộp thoại giọng nói của Google thay thế. */
-  data class Error(val message: String, val canUseSystemDialog: Boolean = false) : VoiceState
+  /**
+   * canUseSystemDialog = true: nên thử hộp thoại giọng nói của Google thay thế.
+   * retryable = true: lỗi nhẹ (im lặng, không nghe rõ) – chế độ nghe liên tục sẽ tự nghe lại.
+   */
+  data class Error(
+    val message: String,
+    val canUseSystemDialog: Boolean = false,
+    val retryable: Boolean = false
+  ) : VoiceState
 }
 
 /**
@@ -132,7 +139,7 @@ class VoiceRecognizer(private val context: Context) {
 
     override fun onResults(results: Bundle?) {
       val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty().filter { it.isNotBlank() }
-      _state.value = if (list.isEmpty()) VoiceState.Error("Không nghe rõ, hãy nói lại gần micro hơn.")
+      _state.value = if (list.isEmpty()) VoiceState.Error("Không nghe rõ, hãy nói lại gần micro hơn.", retryable = true)
       else VoiceState.Result(list)
       recognizer?.let { try { it.destroy() } catch (_: Exception) {} }
       recognizer = null
@@ -153,13 +160,15 @@ class VoiceRecognizer(private val context: Context) {
 
   private fun errorState(error: Int): VoiceState.Error = when (error) {
     SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-      VoiceState.Error("Không nghe rõ, hãy bấm micro và nói lại.")
+      VoiceState.Error("Không nghe rõ, hãy bấm micro và nói lại.", retryable = true)
     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
       VoiceState.Error("Nhận dạng giọng nói cần Internet. Hãy bật mạng, hoặc tải gói tiếng Việt ngoại tuyến trong cài đặt giọng nói của Google.")
     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
       VoiceState.Error("Ứng dụng chưa được cấp quyền Micro.")
     SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-      VoiceState.Error("Dịch vụ nhận dạng đang bận, hãy thử lại sau giây lát.")
+      VoiceState.Error("Dịch vụ nhận dạng đang bận, hãy thử lại sau giây lát.", retryable = true)
+    SpeechRecognizer.ERROR_CLIENT ->   // Một số máy Xiaomi báo lỗi này khi vừa nghe lại ngay
+      VoiceState.Error("Lỗi dịch vụ nhận dạng giọng nói.", canUseSystemDialog = true, retryable = true)
     SpeechRecognizer.ERROR_AUDIO ->
       VoiceState.Error("Không thu được âm thanh từ micro.")
     12, 13 -> // ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE (Android 12+)

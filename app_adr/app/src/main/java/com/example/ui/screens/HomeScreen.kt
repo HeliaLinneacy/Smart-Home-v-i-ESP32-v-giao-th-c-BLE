@@ -92,7 +92,10 @@ fun HomeScreen(vm: MainViewModel, onOpenConnect: () -> Unit) {
     VoiceDialog(
       onDismiss = { showVoice = false },
       onCommand = { candidates -> vm.handleVoiceCommand(candidates) },
-      onSpeak = { text -> if (settings.voiceSpeak) speaker?.speak(text) }
+      onSpeak = { text, done ->
+        val sp = speaker
+        if (settings.voiceSpeak && sp != null) sp.speak(text, done) else done()
+      }
     )
   }
 
