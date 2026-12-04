@@ -1,0 +1,24 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Model nhận diện khuôn mặt (ứng dụng tự tải khi chạy)
+*.tflite
+
+# Biến môi trường, khóa bí mật
+.env
+secrets.h
+
+# Hệ điều hành
+.DS_Store
+Thumbs.db
